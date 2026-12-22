@@ -1,0 +1,23 @@
+# 手元のソースからパッケージを作る。使い方:
+#   cd packaging/arch && makepkg -si
+pkgname=kagari
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='独自の検索エンジン saguri を備えた WebKitGTK ブラウザ'
+arch=('x86_64' 'aarch64')
+license=('custom')
+depends=('webkitgtk-6.0' 'gtk4' 'curl' 'glibc')
+makedepends=('zig' 'odin' 'pkgconf')
+optdepends=('noto-fonts-cjk: 日本語の表示'
+            'gst-plugins-good: 動画と音声の再生'
+            'gst-libav: 動画と音声の再生')
+options=('!lto')
+
+build() {
+    # .toolchain/ がある場合 (make toolchain 済み) は、そちらの Zig と Odin が優先される
+    make -C "$startdir/../.." ZIGFLAGS=-mcpu=baseline
+}
+
+package() {
+    make -C "$startdir/../.." ZIGFLAGS=-mcpu=baseline DESTDIR="$pkgdir" PREFIX=/usr install
+}

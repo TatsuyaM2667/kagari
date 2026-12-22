@@ -1,0 +1,1625 @@
+//! kagari — WebKitGTK を描画に使うブラウザの本体。
+const std = @import("std");
+const c = @import("c.zig");
+const address = @import("address.zig");
+const engine = @import("engine.zig");
+const filter = @import("filter.zig");
+const pages = @import("pages.zig");
+const store = @import("store.zig");
+
+const a = std.heap.c_allocator;
+const join = engine.join;
+
+const app_id = "io.github.kagari.Kagari";
+
+/// Zig の実行時検査に掛かったときは、壊れた状態で続けずにその場で止める。
+pub const panic = std.debug.FullPanic(struct {
+    fn call(msg: []const u8, _: ?usize) noreturn {
+        _ = write(2, "kagari: ", 8);
+        _ = write(2, msg.ptr, msg.len);
+        _ = write(2, "\n", 1);
+        abort();
+    }
+}.call);
+extern fn write(fd: c_int, p: [*]const u8, n: usize) isize;
+extern fn abort() noreturn;
+
+fn oom() noreturn {
+    @panic("メモリ不足");
+}
+
+// ---------------------------------------------------------------------------
+// 全体の状態
+
+const App = struct {
+    gtk: c.Ptr = undefined,
+    session: c.Ptr = undefined,
+    settings: c.Ptr = undefined,
+    content: c.Ptr = undefined, // 全タブ共通の広告ブロック設定
+    filter: c.Opt = null,
+    block_ads: bool = true,
+    history: store.Store = undefined,
+    bookmarks: store.Store = undefined,
+    windows: std.ArrayList(*Window) = .empty,
+    closed: std.ArrayList([:0]u8) = .empty, // 閉じたタブの URL
+    data_dir: [:0]u8 = undefined,
+    config_dir: [:0]u8 = undefined,
+    cache_dir: [:0]u8 = undefined,
+};
+
+var app: App = .{};
+
+fn now() i64 {
+    return @divTrunc(c.g_get_real_time(), 1_000_000);
+}
+
+fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
+    app.data_dir = join(&.{ std.mem.span(c.g_get_user_data_dir()), "/kagari" });
+    app.config_dir = join(&.{ std.mem.span(c.g_get_user_config_dir()), "/kagari" });
+    app.cache_dir = join(&.{ std.mem.span(c.g_get_user_cache_dir()), "/kagari" });
+    for ([_][:0]u8{ app.data_dir, app.config_dir, app.cache_dir }) |d| _ = c.g_mkdir_with_parents(d, 0o700);
+
+    app.history = .init(a);
+    app.bookmarks = .init(a);
+    loadHistory();
+    readInto(&app.bookmarks, "/bookmarks.tsv");
+    if (readFile(app.config_dir, "/adblock-off")) |x| {
+        c.g_free(x.ptr);
+        app.block_ads = false;
+    }
+
+    app.session = c.webkit_network_session_new(app.data_dir, app.cache_dir);
+    c.webkit_network_session_set_itp_enabled(app.session, 1);
+    const cookies = join(&.{ app.data_dir, "/cookies.sqlite" });
+    defer a.free(cookies);
+    c.webkit_cookie_manager_set_persistent_storage(c.webkit_network_session_get_cookie_manager(app.session), cookies, 1);
+    prepareSession(app.session);
+
+    app.settings = c.webkit_settings_new();
+    c.webkit_settings_set_enable_developer_extras(app.settings, 1);
+    c.webkit_settings_set_enable_back_forward_navigation_gestures(app.settings, 1);
+    app.content = c.webkit_user_content_manager_new();
+
+    const ctx = c.webkit_web_context_get_default();
+    const sec = c.webkit_web_context_get_security_manager(ctx);
+    c.webkit_web_context_register_uri_scheme(ctx, "saguri", engine.onScheme, null, null);
+    c.webkit_web_context_register_uri_scheme(ctx, "kagari", onKagariScheme, null, null);
+    for ([_]c.Str{ "saguri", "kagari" }) |s| {
+        c.webkit_security_manager_register_uri_scheme_as_secure(sec, s);
+        // Web サイトがこれらの画面を枠内に表示したり、リンクで開いたりするのを防ぐ
+        c.webkit_security_manager_register_uri_scheme_as_display_isolated(sec, s);
+    }
+    c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "saguri");
+
+    engine.start();
+    loadFilters();
+    c.gtk_window_set_default_icon_name(app_id);
+    for (accels) |x| {
+        const keys = [_]?c.Str{ x[1], if (x.len > 2 and x[2][0] != 0) x[2] else null, null };
+        c.gtk_application_set_accels_for_action(gtk, x[0], &keys);
+    }
+}
+
+fn onShutdown(_: c.Ptr, _: c.Opt) callconv(.c) void {
+    engine.stopJobs();
+    engine.stop();
+}
+
+fn prepareSession(session: c.Ptr) void {
+    c.webkit_website_data_manager_set_favicons_enabled(c.webkit_network_session_get_website_data_manager(session), 1);
+    c.connect(session, "download-started", &onDownload, null);
+}
+
+fn onCommandLine(_: c.Ptr, cmd: c.Ptr, _: c.Opt) callconv(.c) c_int {
+    var n: c_int = 0;
+    const argv = c.g_application_command_line_get_arguments(cmd, &n);
+    defer c.g_strfreev(@ptrCast(argv));
+    const args = argv[0..@intCast(n)];
+    var private = false;
+    var new_window = false;
+    for (args[@min(1, args.len)..]) |x| {
+        if (std.mem.eql(u8, std.mem.span(x.?), "--private")) private = true;
+        if (std.mem.eql(u8, std.mem.span(x.?), "--new-window")) new_window = true;
+    }
+    var win: ?*Window = null;
+    if (!private and !new_window) {
+        for (app.windows.items) |w| if (!w.private) {
+            win = w;
+        };
+    }
+    var opened = false;
+    if (win == null) {
+        const first = app.windows.items.len == 0;
+        win = Window.open(private);
+        if (first and !private) opened = restoreSession(win.?);
+    }
+    for (args[@min(1, args.len)..]) |x| {
+        const s = std.mem.span(x.?);
+        if (std.mem.startsWith(u8, s, "--")) continue;
+        const file = c.g_application_command_line_create_file_for_arg(cmd, x.?);
+        defer c.g_object_unref(file);
+        const path = c.g_file_get_path(file);
+        defer c.g_free(path);
+        if (path != null and c.g_file_test(path.?, 1 << 4) != 0) {
+            const uri = c.g_file_get_uri(file);
+            defer c.g_free(uri);
+            _ = win.?.addTab(uri, true);
+        } else {
+            const uri = toUri(s);
+            defer a.free(uri);
+            _ = win.?.addTab(uri, true);
+        }
+        opened = true;
+    }
+    if (!opened and c.gtk_notebook_get_n_pages(win.?.book) == 0) {
+        _ = win.?.addTab(engine.home, true);
+        _ = c.gtk_widget_grab_focus(win.?.entry);
+    }
+    c.gtk_window_present(win.?.gtk);
+    return 0;
+}
+
+/// 入力された文字列を、開くべき URL にする。
+fn toUri(input: []const u8) [:0]u8 {
+    const s = address.trim(input);
+    return switch (address.classify(s)) {
+        .url => join(&.{s}),
+        .https_host => join(&.{ "https://", s }),
+        .http_host => join(&.{ "http://", s }),
+        .path => blk: {
+            const z = join(&.{s});
+            defer a.free(z);
+            const uri = c.g_filename_to_uri(z, null, null) orelse break :blk searchUri(s);
+            defer c.g_free(uri);
+            break :blk join(&.{std.mem.span(uri)});
+        },
+        .search => searchUri(if (s.len > 0 and s[0] == '?') s[1..] else s),
+    };
+}
+
+fn searchUri(words: []const u8) [:0]u8 {
+    const z = join(&.{words});
+    defer a.free(z);
+    const q = c.g_uri_escape_string(z, null, 0);
+    defer c.g_free(q);
+    return join(&.{ engine.home, "search?q=", std.mem.span(q) });
+}
+
+// ---------------------------------------------------------------------------
+// 保存ファイル
+
+fn readFile(dir: []const u8, name: []const u8) ?[]u8 {
+    const path = join(&.{ dir, name });
+    defer a.free(path);
+    var p: ?[*]u8 = null;
+    var n: usize = 0;
+    if (c.g_file_get_contents(path, &p, &n, null) == 0) return null;
+    return p.?[0..n];
+}
+
+fn writeFile(dir: []const u8, name: []const u8, data: []const u8) void {
+    const path = join(&.{ dir, name });
+    defer a.free(path);
+    // 一時ファイルに書いて差し替えるので、途中で落ちても前の内容が残る
+    _ = c.g_file_set_contents_full(path, data.ptr, @intCast(data.len), 1, 0o600, null);
+}
+
+fn readInto(s: *store.Store, name: []const u8) void {
+    const data = readFile(app.data_dir, name) orelse return;
+    defer c.g_free(data.ptr);
+    s.parse(data) catch oom();
+}
+
+fn saveStore(s: *store.Store, name: []const u8, keep: usize) void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    const items = s.list.items;
+    for (items[items.len -| keep..]) |e| s.formatLine(&out, e) catch oom();
+    writeFile(app.data_dir, name, out.items);
+}
+
+const history_file = "/history.tsv";
+const max_history = 20_000;
+
+fn loadHistory() void {
+    readInto(&app.history, history_file);
+    if (app.history.lines <= max_history * 2) return;
+    // 追記だけでは増え続けるので、新しい順に max_history 件へ詰める
+    std.mem.sort(store.Entry, app.history.list.items, {}, struct {
+        fn older(_: void, x: store.Entry, y: store.Entry) bool {
+            return x.time < y.time;
+        }
+    }.older);
+    saveStore(&app.history, history_file, max_history);
+    app.history.clear();
+    readInto(&app.history, history_file);
+}
+
+fn recordVisit(url: []const u8, title: []const u8, time: i64) void {
+    app.history.put(url, title, time) catch oom();
+    const i = app.history.by_url.get(url) orelse return;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(a);
+    app.history.formatLine(&line, app.history.list.items[i]) catch oom();
+    const path = join(&.{ app.data_dir, history_file });
+    defer a.free(path);
+    const fd = open(path, 0o1 | 0o100 | 0o2000 | 0o2000000, @as(c_uint, 0o600)); // WRONLY|CREAT|APPEND|CLOEXEC
+    if (fd < 0) return;
+    _ = write(fd, line.items.ptr, line.items.len);
+    _ = close(fd);
+}
+extern fn open(path: c.Str, flags: c_int, ...) c_int;
+extern fn close(fd: c_int) c_int;
+
+fn saveSession() void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    for (app.windows.items) |w| {
+        if (w.private) continue;
+        for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
+            const view = c.gtk_notebook_get_nth_page(w.book, @intCast(i)) orelse continue;
+            const uri = std.mem.span(c.webkit_web_view_get_uri(view) orelse continue);
+            out.appendSlice(a, uri) catch oom();
+            out.append(a, '\n') catch oom();
+        }
+    }
+    writeFile(app.data_dir, "/session", out.items);
+}
+
+fn restoreSession(w: *Window) bool {
+    const data = readFile(app.data_dir, "/session") orelse return false;
+    defer c.g_free(data.ptr);
+    var any = false;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    var n: usize = 0;
+    while (it.next()) |uri| : (n += 1) {
+        if (n == 60) break;
+        const z = join(&.{uri});
+        defer a.free(z);
+        _ = w.addTab(z, true);
+        any = true;
+    }
+    return any;
+}
+
+// ---------------------------------------------------------------------------
+// 広告ブロック
+
+fn loadFilters() void {
+    var texts: std.ArrayList([]const u8) = .empty;
+    defer texts.deinit(a);
+    texts.append(a, @embedFile("blocklist.txt")) catch oom();
+    const dir = join(&.{ app.config_dir, "/filters" });
+    defer a.free(dir);
+    if (c.g_dir_open(dir, 0, null)) |d| {
+        defer c.g_dir_close(d);
+        while (c.g_dir_read_name(d)) |name| {
+            const n = std.mem.span(name);
+            if (!std.mem.endsWith(u8, n, ".txt")) continue;
+            const slash = join(&.{ "/", n });
+            defer a.free(slash);
+            if (readFile(dir, slash)) |t| texts.append(a, t) catch oom();
+        }
+    }
+    defer for (texts.items[1..]) |t| c.g_free(@constCast(t.ptr));
+
+    const res = filter.convert(a, texts.items) catch oom();
+    defer a.free(res.json);
+    const path = join(&.{ app.cache_dir, "/filters" });
+    defer a.free(path);
+    const fs = c.webkit_user_content_filter_store_new(path);
+    // 内容のハッシュを名前にして、前回変換したものがあれば使い回す
+    const load = a.create(FilterLoad) catch oom();
+    var id: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&id, "f{x}", .{std.hash.Wyhash.hash(0, res.json)}) catch unreachable;
+    load.* = .{ .id = join(&.{name}), .json = c.g_bytes_new(res.json.ptr, res.json.len) };
+    c.webkit_user_content_filter_store_load(fs, load.id, null, onFilterLoaded, load);
+}
+
+const FilterLoad = struct { id: [:0]u8, json: c.Ptr };
+
+fn onFilterLoaded(fs: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const load: *FilterLoad = @ptrCast(@alignCast(data.?));
+    if (c.webkit_user_content_filter_store_load_finish(fs.?, r, null)) |f| {
+        useFilter(f);
+        finishFilter(fs.?, load);
+    } else {
+        c.webkit_user_content_filter_store_save(fs.?, load.id, load.json, null, onFilterSaved, load);
+    }
+}
+
+fn onFilterSaved(fs: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    var e: ?*c.GError = null;
+    if (c.webkit_user_content_filter_store_save_finish(fs.?, r, &e)) |f| {
+        useFilter(f);
+    } else {
+        const msg = std.mem.span(e.?.message);
+        std.debug.print("kagari: 広告ブロック一覧を読み込めません: {s}\n", .{msg});
+        for (app.windows.items) |w| w.say("広告ブロック一覧を読み込めませんでした。~/.config/kagari/filters を確かめてください。");
+        c.g_error_free(e.?);
+    }
+    finishFilter(fs.?, @ptrCast(@alignCast(data.?)));
+}
+
+fn finishFilter(fs: c.Ptr, load: *FilterLoad) void {
+    c.g_bytes_unref(load.json);
+    a.free(load.id);
+    a.destroy(load);
+    c.g_object_unref(fs);
+}
+
+fn useFilter(f: c.Ptr) void {
+    app.filter = f;
+    if (app.block_ads) c.webkit_user_content_manager_add_filter(app.content, f);
+}
+
+// ---------------------------------------------------------------------------
+// kagari:// の画面
+
+fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
+    const uri = std.mem.span(c.webkit_uri_scheme_request_get_uri(req));
+    const d = c.g_date_time_new_now_local();
+    const offset = @divTrunc(c.g_date_time_get_utc_offset(d), 1_000_000);
+    c.g_date_time_unref(d);
+
+    var query: [:0]u8 = join(&.{""});
+    defer a.free(query);
+    if (std.mem.indexOf(u8, uri, "?q=")) |i| {
+        const raw = join(&.{uri[i + 3 ..]});
+        defer a.free(raw);
+        std.mem.replaceScalar(u8, raw, '+', ' ');
+        if (c.g_uri_unescape_string(raw, null)) |q| {
+            defer c.g_free(q);
+            a.free(query);
+            query = join(&.{std.mem.span(q)});
+        }
+    }
+    const what: pages.List, const from = if (std.mem.startsWith(u8, uri, "kagari://app/bookmarks"))
+        .{ pages.List{ .title = "ブックマーク", .action = "/bookmarks", .empty = "ブックマークはまだありません。アドレスバーの右の星で追加できます。", .by_day = false }, &app.bookmarks }
+    else
+        .{ pages.List{ .title = "履歴", .action = "/history", .empty = "履歴はありません。", .by_day = true }, &app.history };
+    const html = pages.list(a, from, what, query, offset) catch oom();
+    defer a.free(html);
+    const bytes = c.g_bytes_new(html.ptr, html.len);
+    defer c.g_bytes_unref(bytes);
+    const stream = c.g_memory_input_stream_new_from_bytes(bytes);
+    defer c.g_object_unref(stream);
+    c.webkit_uri_scheme_request_finish(req, stream, @intCast(html.len), "text/html");
+}
+
+// ---------------------------------------------------------------------------
+// ウィンドウ
+
+const max_choices = 8;
+
+const Window = struct {
+    gtk: c.Ptr,
+    private: bool,
+    session: c.Ptr,
+    book: c.Ptr, // タブ。各ページは WebKitWebView そのもの
+    entry: c.Ptr,
+    back: c.Ptr,
+    forward: c.Ptr,
+    reload: c.Ptr,
+    star: c.Ptr,
+    popover: c.Ptr,
+    choices: c.Ptr,
+    choice_uris: [max_choices]?[:0]u8 = @splat(null),
+    find_bar: c.Ptr,
+    find_entry: c.Ptr,
+    status: c.Ptr,
+    status_text: c.Ptr,
+    status_open: c.Ptr,
+    status_path: ?[:0]u8 = null,
+    status_timer: c_uint = 0,
+    setting_text: bool = false, // プログラムから入力欄を書き換えている間だけ true
+    editing: bool = false, // 利用者が入力欄を編集中
+    closing: bool = false,
+
+    fn open(private: bool) *Window {
+        const w = a.create(Window) catch oom();
+        const gtk = c.gtk_application_window_new(app.gtk);
+        const header = c.gtk_header_bar_new();
+        const box = c.gtk_box_new(1, 0);
+        const status = c.gtk_box_new(0, 8);
+        w.* = .{
+            .gtk = gtk,
+            .private = private,
+            .session = if (private) c.webkit_network_session_new_ephemeral() else c.g_object_ref(app.session),
+            .book = c.gtk_notebook_new(),
+            .entry = c.gtk_entry_new(),
+            .back = actionButton("go-previous-symbolic", "戻る", "win.back"),
+            .forward = actionButton("go-next-symbolic", "進む", "win.forward"),
+            .reload = actionButton("view-refresh-symbolic", "再読み込み", "win.reload"),
+            .star = actionButton("non-starred-symbolic", "ブックマークに追加", "win.bookmark"),
+            .popover = c.gtk_popover_new(),
+            .choices = c.gtk_list_box_new(),
+            .find_bar = c.gtk_search_bar_new(),
+            .find_entry = c.gtk_search_entry_new(),
+            .status = status,
+            .status_text = c.gtk_label_new(null),
+            .status_open = c.gtk_button_new_with_label("フォルダを開く"),
+        };
+        if (private) prepareSession(w.session);
+        c.gtk_window_set_default_size(gtk, 1180, 800);
+        installActions(w);
+
+        // 上部: 戻る 進む 再読み込み [アドレス] 星 メニュー
+        c.gtk_header_bar_pack_start(header, w.back);
+        c.gtk_header_bar_pack_start(header, w.forward);
+        c.gtk_header_bar_pack_start(header, w.reload);
+        c.gtk_header_bar_set_title_widget(header, w.entry);
+        const menu = c.gtk_menu_button_new();
+        c.gtk_menu_button_set_icon_name(menu, "open-menu-symbolic");
+        c.gtk_menu_button_set_menu_model(menu, buildMenu());
+        c.gtk_menu_button_set_primary(menu, 1);
+        c.gtk_widget_set_tooltip_text(menu, "メニュー");
+        c.gtk_header_bar_pack_end(header, menu);
+        c.gtk_header_bar_pack_end(header, w.star);
+        c.gtk_window_set_titlebar(gtk, header);
+        if (private) c.gtk_widget_add_css_class(gtk, "private");
+
+        c.gtk_widget_set_hexpand(w.entry, 1);
+        c.gtk_entry_set_input_purpose(w.entry, 5); // URL
+        c.gtk_entry_set_placeholder_text(w.entry, if (private) "検索語かアドレス（プライベート）" else "検索語かアドレス");
+        c.gtk_entry_set_icon_activatable(w.entry, 0, 0);
+        c.connect(w.entry, "activate", &onEntryActivate, w);
+        c.connect(w.entry, "changed", &onEntryChanged, w);
+        // 上下・Esc は IME が使わなかったときだけ届くよう、子の GtkText より後 (バブル段階) で受ける
+        const keys = c.gtk_event_controller_key_new();
+        c.connect(keys, "key-pressed", &onEntryKey, w);
+        c.gtk_widget_add_controller(w.entry, keys);
+        const focus = c.gtk_event_controller_focus_new();
+        c.connect(focus, "enter", &onEntryFocus, w);
+        c.connect(focus, "leave", &onEntryBlur, w);
+        c.gtk_widget_add_controller(w.entry, focus);
+
+        // 入力候補
+        c.gtk_widget_set_parent(w.popover, w.entry);
+        c.gtk_popover_set_autohide(w.popover, 0);
+        c.gtk_popover_set_has_arrow(w.popover, 0);
+        c.gtk_popover_set_position(w.popover, 3);
+        c.gtk_widget_set_can_focus(w.popover, 0);
+        c.gtk_popover_set_child(w.popover, w.choices);
+        c.connect(w.choices, "row-activated", &onChoice, w);
+
+        // ページ内検索
+        const find_box = c.gtk_box_new(0, 4);
+        c.gtk_box_append(find_box, w.find_entry);
+        c.gtk_box_append(find_box, actionButton("go-up-symbolic", "前の一致", "win.find-previous"));
+        c.gtk_box_append(find_box, actionButton("go-down-symbolic", "次の一致", "win.find-next"));
+        c.gtk_search_bar_set_child(w.find_bar, find_box);
+        c.gtk_search_bar_connect_entry(w.find_bar, w.find_entry);
+        c.gtk_search_bar_set_show_close_button(w.find_bar, 1);
+        c.connect(w.find_entry, "search-changed", &onFindChanged, w);
+        c.connect(w.find_entry, "activate", &onFindNext, w);
+        c.connect(w.find_entry, "next-match", &onFindNext, w);
+        c.connect(w.find_entry, "previous-match", &onFindPrevious, w);
+        c.connect(w.find_bar, "notify::search-mode-enabled", &onFindToggled, w);
+
+        // タブ
+        c.gtk_notebook_set_scrollable(w.book, 1);
+        c.gtk_notebook_set_show_border(w.book, 0);
+        c.gtk_widget_set_vexpand(w.book, 1);
+        c.gtk_notebook_set_action_widget(w.book, actionButton("tab-new-symbolic", "新しいタブ", "win.new-tab"), 1);
+        c.connect(w.book, "switch-page", &onSwitchPage, w);
+
+        // 下部の通知
+        c.gtk_widget_add_css_class(status, "status");
+        c.gtk_label_set_ellipsize(w.status_text, 2);
+        c.gtk_label_set_xalign(w.status_text, 0);
+        c.gtk_widget_set_hexpand(w.status_text, 1);
+        c.gtk_box_append(status, w.status_text);
+        c.gtk_box_append(status, w.status_open);
+        c.connect(w.status_open, "clicked", &onStatusOpen, w);
+        const hide = c.gtk_button_new_from_icon_name("window-close-symbolic");
+        c.gtk_button_set_has_frame(hide, 0);
+        c.gtk_widget_set_tooltip_text(hide, "通知を閉じる");
+        c.connect(hide, "clicked", &onStatusClose, w);
+        c.gtk_box_append(status, hide);
+        c.gtk_widget_set_visible(status, 0);
+
+        c.gtk_box_append(box, w.find_bar);
+        c.gtk_box_append(box, w.book);
+        c.gtk_box_append(box, status);
+        c.gtk_window_set_child(gtk, box);
+        c.connect(gtk, "close-request", &onCloseRequest, w);
+        installCss(gtk);
+        app.windows.append(a, w) catch oom();
+        return w;
+    }
+
+    fn from(data: c.Opt) *Window {
+        return @ptrCast(@alignCast(data.?));
+    }
+
+    /// 非同期処理から戻ったときに、ウィンドウがまだあるかを確かめる。
+    fn alive(data: c.Opt) ?*Window {
+        for (app.windows.items) |w| if (@as(?*anyopaque, w) == data) return w;
+        return null;
+    }
+
+    fn view(w: *Window) ?c.Ptr {
+        const i = c.gtk_notebook_get_current_page(w.book);
+        return if (i < 0) null else c.gtk_notebook_get_nth_page(w.book, i);
+    }
+
+    fn addTab(w: *Window, uri: c.Str, front: bool) c.Ptr {
+        const v = c.g_object_new(
+            c.webkit_web_view_get_type(),
+            "network-session",
+            w.session,
+            "settings",
+            app.settings,
+            "user-content-manager",
+            app.content,
+            @as(?*anyopaque, null),
+        );
+        w.attach(v, front);
+        c.webkit_web_view_load_uri(v, uri);
+        return v;
+    }
+
+    fn attach(w: *Window, v: c.Ptr, front: bool) void {
+        const icon = c.gtk_image_new();
+        const label = c.gtk_label_new("新しいタブ");
+        const close_btn = c.gtk_button_new_from_icon_name("window-close-symbolic");
+        const tab = c.gtk_box_new(0, 6);
+        c.gtk_image_set_from_icon_name(icon, "text-html-symbolic");
+        c.gtk_label_set_ellipsize(label, 3);
+        c.gtk_label_set_width_chars(label, 16);
+        c.gtk_label_set_max_width_chars(label, 16);
+        c.gtk_label_set_xalign(label, 0);
+        c.gtk_button_set_has_frame(close_btn, 0);
+        c.gtk_widget_add_css_class(close_btn, "tab-close");
+        c.gtk_widget_set_focus_on_click(close_btn, 0);
+        c.gtk_widget_set_tooltip_text(close_btn, "タブを閉じる");
+        c.gtk_box_append(tab, icon);
+        c.gtk_box_append(tab, label);
+        c.gtk_box_append(tab, close_btn);
+        c.g_object_set_data(v, "window", w);
+        c.g_object_set_data(v, "label", label);
+        c.g_object_set_data(v, "icon", icon);
+        c.g_object_set_data(v, "tab", tab);
+        c.connect(close_btn, "clicked", &onTabClose, v);
+        const middle = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(middle, 2);
+        c.connect(middle, "released", &onTabMiddle, v);
+        c.gtk_widget_add_controller(tab, middle);
+
+        c.connect(v, "load-changed", &onLoadChanged, null);
+        c.connect(v, "load-failed", &onLoadFailed, null);
+        c.connect(v, "load-failed-with-tls-errors", &onTlsFailed, null);
+        c.connect(v, "web-process-terminated", &onCrashed, null);
+        c.connect(v, "notify::title", &onTitle, null);
+        c.connect(v, "notify::uri", &onUri, null);
+        c.connect(v, "notify::favicon", &onFavicon, null);
+        c.connect(v, "notify::is-loading", &onProgress, null);
+        c.connect(v, "notify::estimated-load-progress", &onProgress, null);
+        c.connect(v, "decide-policy", &onPolicy, null);
+        c.connect(v, "permission-request", &onPermission, null);
+        c.connect(v, "create", &onCreate, null);
+        c.connect(v, "close", &onViewClose, null);
+        c.connect(v, "enter-fullscreen", &onEnterFullscreen, null);
+        c.connect(v, "leave-fullscreen", &onLeaveFullscreen, null);
+
+        const at = c.gtk_notebook_insert_page(w.book, v, tab, c.gtk_notebook_get_current_page(w.book) + 1);
+        c.gtk_notebook_set_tab_reorderable(w.book, v, 1);
+        if (front) {
+            c.gtk_notebook_set_current_page(w.book, at);
+            _ = c.gtk_widget_grab_focus(v);
+            w.show(v);
+        }
+    }
+
+    fn closeTab(w: *Window, v: c.Ptr) void {
+        const i = c.gtk_notebook_page_num(w.book, v);
+        if (i < 0) return;
+        if (!w.private) if (c.webkit_web_view_get_uri(v)) |uri| {
+            app.closed.append(a, join(&.{std.mem.span(uri)})) catch oom();
+            if (app.closed.items.len > 30) a.free(app.closed.orderedRemove(0));
+        };
+        if (c.gtk_notebook_get_n_pages(w.book) == 1) return c.gtk_window_close(w.gtk);
+        c.g_object_set_data(v, "window", null);
+        c.gtk_notebook_remove_page(w.book, i);
+        saveSession();
+    }
+
+    fn setText(w: *Window, s: c.Str) void {
+        w.setting_text = true;
+        c.gtk_editable_set_text(w.entry, s);
+        w.setting_text = false;
+        w.editing = false;
+    }
+
+    /// 表示中のタブに合わせて、上部の部品をすべて更新する。
+    fn show(w: *Window, v: c.Ptr) void {
+        const uri: []const u8 = if (c.webkit_web_view_get_uri(v)) |u| std.mem.span(u) else "";
+        if (!w.editing) w.showAddress(uri);
+        c.gtk_widget_set_sensitive(w.back, c.webkit_web_view_can_go_back(v));
+        c.gtk_widget_set_sensitive(w.forward, c.webkit_web_view_can_go_forward(v));
+
+        const loading = c.webkit_web_view_is_loading(v) != 0;
+        c.gtk_button_set_icon_name(w.reload, if (loading) "process-stop-symbolic" else "view-refresh-symbolic");
+        c.gtk_widget_set_tooltip_text(w.reload, if (loading) "読み込みを中止" else "再読み込み");
+        c.gtk_entry_set_progress_fraction(w.entry, if (loading) c.webkit_web_view_get_estimated_load_progress(v) else 0);
+
+        const marked = app.bookmarks.has(uri);
+        c.gtk_button_set_icon_name(w.star, if (marked) "starred-symbolic" else "non-starred-symbolic");
+        c.gtk_widget_set_tooltip_text(w.star, if (marked) "ブックマークから外す" else "ブックマークに追加");
+        c.gtk_widget_set_sensitive(w.star, @intFromBool(address.isWeb(uri)));
+
+        const title: []const u8 = if (c.webkit_web_view_get_title(v)) |t| std.mem.span(t) else "";
+        const full = join(&.{ if (title.len > 0) title else "kagari", if (w.private) "（プライベート）" else "" });
+        defer a.free(full);
+        c.gtk_window_set_title(w.gtk, full);
+    }
+
+    fn showAddress(w: *Window, uri: []const u8) void {
+        const secure = std.mem.startsWith(u8, uri, "https://");
+        const plain = std.mem.startsWith(u8, uri, "http://");
+        c.gtk_entry_set_icon_from_icon_name(w.entry, 0, if (secure) "channel-secure-symbolic" else if (plain) "channel-insecure-symbolic" else "system-search-symbolic");
+        c.gtk_entry_set_icon_tooltip_text(w.entry, 0, if (secure) "暗号化された接続" else if (plain) "暗号化されていない接続" else null);
+
+        if (std.mem.eql(u8, uri, engine.home)) return w.setText("");
+        const search = engine.home ++ "search?q=";
+        if (std.mem.startsWith(u8, uri, search)) {
+            // 検索結果では URL の代わりに検索語を出し、そのまま直せるようにする
+            const rest = uri[search.len..];
+            const raw = join(&.{rest[0 .. std.mem.indexOfScalar(u8, rest, '&') orelse rest.len]});
+            defer a.free(raw);
+            std.mem.replaceScalar(u8, raw, '+', ' ');
+            if (c.g_uri_unescape_string(raw, null)) |q| {
+                defer c.g_free(q);
+                return w.setText(q);
+            }
+        }
+        const z = join(&.{uri});
+        defer a.free(z);
+        if (c.webkit_uri_for_display(z)) |d| {
+            defer c.g_free(d);
+            return w.setText(d);
+        }
+        w.setText(z);
+    }
+
+    fn navigate(w: *Window, uri: c.Str) void {
+        w.editing = false;
+        c.gtk_popover_popdown(w.popover);
+        const v = w.view() orelse return;
+        c.webkit_web_view_load_uri(v, uri);
+        _ = c.gtk_widget_grab_focus(v);
+    }
+
+    fn say(w: *Window, message: []const u8) void {
+        w.sayFor(message, 8000);
+    }
+
+    /// ms が 0 なら、次の通知か利用者が閉じるまで出し続ける。
+    fn sayFor(w: *Window, message: []const u8, ms: c_uint) void {
+        const valid = c.g_utf8_make_valid(message.ptr, @intCast(message.len));
+        defer c.g_free(valid);
+        if (w.status_timer != 0) _ = c.g_source_remove(w.status_timer);
+        w.status_timer = if (ms > 0) c.g_timeout_add(ms, onStatusTimer, w) else 0;
+        c.gtk_label_set_text(w.status_text, valid);
+        c.gtk_widget_set_visible(w.status_open, 0);
+        c.gtk_widget_set_visible(w.status, 1);
+    }
+
+    fn hideStatus(w: *Window) void {
+        if (w.status_timer != 0) _ = c.g_source_remove(w.status_timer);
+        w.status_timer = 0;
+        c.gtk_widget_set_visible(w.status, 0);
+    }
+
+    fn hideChoices(w: *Window) void {
+        c.gtk_popover_popdown(w.popover);
+        c.gtk_list_box_unselect_all(w.choices);
+    }
+
+    fn showChoices(w: *Window) void {
+        while (c.gtk_list_box_get_row_at_index(w.choices, 0)) |row| c.gtk_list_box_remove(w.choices, row);
+        for (&w.choice_uris) |*u| {
+            if (u.*) |x| a.free(x);
+            u.* = null;
+        }
+        const input = address.trim(std.mem.span(c.gtk_editable_get_text(w.entry)));
+        var found: [max_choices]store.Match = undefined;
+        const hits = app.history.match(input, now(), &found);
+        var marked: [max_choices]store.Match = undefined;
+        const marks = app.bookmarks.match(input, now(), &marked);
+        var n: usize = 0;
+        for ([_][]store.Match{ marks[0..@min(3, marks.len)], hits }) |group| {
+            next: for (group) |m| {
+                if (n == max_choices) break;
+                for (w.choice_uris[0..n]) |u| if (std.mem.eql(u8, u.?, m.entry.url)) continue :next;
+                w.choice_uris[n] = join(&.{m.entry.url});
+                c.gtk_list_box_append(w.choices, choiceRow(m.entry));
+                n += 1;
+            }
+        }
+        if (n == 0) return w.hideChoices();
+        c.gtk_widget_set_size_request(w.popover, c.gtk_widget_get_width(w.entry), -1);
+        c.gtk_popover_popup(w.popover);
+        c.gtk_list_box_unselect_all(w.choices);
+    }
+
+    fn step(w: *Window, by: c_int) void {
+        const v = w.view() orelse return;
+        const n = c.gtk_notebook_get_n_pages(w.book);
+        c.gtk_notebook_set_current_page(w.book, @mod(c.gtk_notebook_page_num(w.book, v) + by, n));
+        _ = c.gtk_widget_grab_focus(w.view().?);
+    }
+};
+
+fn choiceRow(e: *const store.Entry) c.Ptr {
+    const box = c.gtk_box_new(1, 0);
+    const title = c.gtk_label_new(e.title);
+    const url = c.gtk_label_new(e.url);
+    for ([_]c.Ptr{ title, url }) |l| {
+        c.gtk_label_set_ellipsize(l, 3);
+        c.gtk_label_set_xalign(l, 0);
+        c.gtk_label_set_max_width_chars(l, 60);
+        c.gtk_box_append(box, l);
+    }
+    c.gtk_widget_add_css_class(url, "dim-label");
+    c.gtk_widget_add_css_class(url, "caption");
+    return box;
+}
+
+fn actionButton(icon: c.Str, tip: c.Str, action: c.Str) c.Ptr {
+    const b = c.gtk_button_new_from_icon_name(icon);
+    c.gtk_button_set_has_frame(b, 0);
+    c.gtk_widget_set_tooltip_text(b, tip);
+    c.gtk_actionable_set_action_name(b, action);
+    c.gtk_widget_set_focus_on_click(b, 0);
+    return b;
+}
+
+var css_done = false;
+
+fn installCss(widget: c.Ptr) void {
+    if (css_done) return;
+    css_done = true;
+    const p = c.gtk_css_provider_new();
+    c.gtk_css_provider_load_from_string(p,
+        \\.status { padding: 4px 8px 4px 14px; border-top: 1px solid alpha(currentColor, .15); }
+        \\.tab-close { min-width: 20px; min-height: 20px; padding: 0; }
+        \\.caption { font-size: smaller; }
+        \\window.private headerbar { background-image: linear-gradient(alpha(#8a4fb0, .38), alpha(#8a4fb0, .38)); }
+    );
+    c.gtk_style_context_add_provider_for_display(c.gtk_widget_get_display(widget), p, 600);
+}
+
+fn onCloseRequest(_: c.Ptr, data: c.Opt) callconv(.c) c_int {
+    const w = Window.from(data);
+    var others = false;
+    for (app.windows.items) |x| {
+        if (x != w and !x.private) others = true;
+    }
+    // 最後のウィンドウのタブは次回の起動で開き直すので、閉じる前の状態を残す
+    if (!w.private and !others) saveSession();
+    for (app.windows.items, 0..) |x, i| if (x == w) {
+        _ = app.windows.orderedRemove(i);
+        break;
+    };
+    if (!w.private and others) saveSession();
+
+    w.closing = true;
+    w.hideStatus();
+    _ = c.g_signal_handlers_disconnect_matched(w.book, 1 << 4, 0, 0, null, null, w);
+    _ = c.g_signal_handlers_disconnect_matched(w.find_bar, 1 << 4, 0, 0, null, null, w);
+    _ = c.g_signal_handlers_disconnect_matched(w.find_entry, 1 << 4, 0, 0, null, null, w);
+    _ = c.g_signal_handlers_disconnect_matched(w.entry, 1 << 4, 0, 0, null, null, w);
+    for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
+        c.g_object_set_data(c.gtk_notebook_get_nth_page(w.book, @intCast(i)).?, "window", null);
+    }
+    c.gtk_widget_unparent(w.popover);
+    c.g_object_unref(w.session);
+    // 部品からの通知がすべて終わってから解放する
+    _ = c.g_timeout_add(1000, freeWindow, w);
+    return 0;
+}
+
+fn freeWindow(data: c.Opt) callconv(.c) c_int {
+    const w = Window.from(data);
+    for (w.choice_uris) |u| if (u) |x| a.free(x);
+    if (w.status_path) |p| a.free(p);
+    a.destroy(w);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// アドレスバー
+
+fn onEntryActivate(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    if (c.gtk_widget_get_visible(w.popover) != 0) {
+        if (c.gtk_list_box_get_selected_row(w.choices)) |row| return onChoice(w.choices, row, w);
+    }
+    const text = std.mem.span(c.gtk_editable_get_text(w.entry));
+    if (address.trim(text).len == 0) return;
+    const uri = toUri(text);
+    defer a.free(uri);
+    w.navigate(uri);
+}
+
+fn onChoice(_: c.Ptr, row: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    const i: usize = @intCast(c.gtk_list_box_row_get_index(row));
+    if (i < max_choices) if (w.choice_uris[i]) |u| w.navigate(u);
+}
+
+fn onEntryChanged(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    if (w.setting_text) return;
+    w.editing = true;
+    w.showChoices();
+}
+
+fn onEntryKey(_: c.Ptr, key: c_uint, _: c_uint, _: c_uint, data: c.Opt) callconv(.c) c_int {
+    const w = Window.from(data);
+    const down = 0xff54;
+    const up = 0xff52;
+    const escape = 0xff1b;
+    switch (key) {
+        down, up => {
+            if (c.gtk_widget_get_visible(w.popover) == 0) return 0;
+            const row = c.gtk_list_box_get_selected_row(w.choices);
+            const i = if (row) |r| c.gtk_list_box_row_get_index(r) else -1;
+            var next = if (key == down) i + 1 else i - 1;
+            if (i == -1 and key == up) {
+                next = 0;
+                while (c.gtk_list_box_get_row_at_index(w.choices, next + 1) != null) next += 1;
+            }
+            if (next >= 0) c.gtk_list_box_select_row(w.choices, c.gtk_list_box_get_row_at_index(w.choices, next)) else c.gtk_list_box_unselect_all(w.choices);
+            return 1;
+        },
+        escape => {
+            w.hideChoices();
+            w.editing = false;
+            if (w.view()) |v| {
+                w.show(v);
+                _ = c.gtk_widget_grab_focus(v);
+            }
+            return 1;
+        },
+        else => return 0,
+    }
+}
+
+fn onEntryFocus(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    // クリックによるカーソル移動が済んでから全体を選ぶ
+    _ = c.g_timeout_add(20, selectAll, data);
+}
+
+fn selectAll(data: c.Opt) callconv(.c) c_int {
+    const w = Window.alive(data) orelse return 0;
+    if (!w.editing) c.gtk_editable_select_region(w.entry, 0, -1);
+    return 0;
+}
+
+fn onEntryBlur(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    if (!w.closing) w.hideChoices();
+}
+
+// ---------------------------------------------------------------------------
+// タブとページの出来事
+
+fn windowOf(v: c.Ptr) ?*Window {
+    return @ptrCast(@alignCast(c.g_object_get_data(v, "window")));
+}
+
+fn onTabClose(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (windowOf(data.?)) |w| w.closeTab(data.?);
+}
+
+fn onTabMiddle(_: c.Ptr, _: c_int, _: f64, _: f64, data: c.Opt) callconv(.c) void {
+    if (windowOf(data.?)) |w| w.closeTab(data.?);
+}
+
+fn onViewClose(v: c.Ptr, _: c.Opt) callconv(.c) void {
+    if (windowOf(v)) |w| w.closeTab(v);
+}
+
+fn onSwitchPage(_: c.Ptr, v: c.Ptr, _: c_uint, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    w.editing = false;
+    w.hideChoices();
+    c.gtk_search_bar_set_search_mode(w.find_bar, 0);
+    w.show(v);
+}
+
+fn refresh(v: c.Ptr) void {
+    const w = windowOf(v) orelse return;
+    if (w.view() == v) w.show(v);
+}
+
+fn onUri(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    refresh(v);
+}
+
+fn onProgress(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    refresh(v);
+}
+
+fn onTitle(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    const w = windowOf(v) orelse return;
+    const title = c.webkit_web_view_get_title(v) orelse "";
+    const text: c.Str = if (title[0] != 0) title else "無題";
+    c.gtk_label_set_text(c.g_object_get_data(v, "label").?, text);
+    c.gtk_widget_set_tooltip_text(c.g_object_get_data(v, "tab").?, text);
+    // 題名は読み込み完了の後に届くことがある。直前の訪問の題名を直す
+    if (!w.private and title[0] != 0 and c.webkit_web_view_is_loading(v) == 0) {
+        const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
+        if (app.history.by_url.get(uri)) |i| {
+            const e = app.history.list.items[i];
+            if (!std.mem.eql(u8, e.title, std.mem.span(title)) and now() - e.time < 10) recordVisit(uri, std.mem.span(title), e.time);
+        }
+    }
+    if (w.view() == v) w.show(v);
+}
+
+fn onFavicon(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    if (windowOf(v) == null) return;
+    const icon = c.g_object_get_data(v, "icon").?;
+    if (c.webkit_web_view_get_favicon(v)) |f| {
+        c.gtk_image_set_from_paintable(icon, f);
+    } else {
+        c.gtk_image_set_from_icon_name(icon, "text-html-symbolic");
+    }
+}
+
+fn onLoadChanged(v: c.Ptr, event: c_int, _: c.Opt) callconv(.c) void {
+    const w = windowOf(v) orelse return;
+    refresh(v);
+    if (w.private) return;
+    if (event == 2) { // 表示する URL が確定した
+        c.g_object_set_data(v, "committed", v);
+        saveSession();
+    }
+    // ダウンロードになった移動も「完了」は届くが、ページは変わっていないので数えない
+    if (event == 3 and c.g_object_get_data(v, "committed") != null) {
+        c.g_object_set_data(v, "committed", null);
+        const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse return);
+        if (!address.isWeb(uri) or c.g_object_get_data(v, "failed") != null) {
+            c.g_object_set_data(v, "failed", null);
+            return;
+        }
+        const title = if (c.webkit_web_view_get_title(v)) |t| std.mem.span(t) else "";
+        recordVisit(uri, title, now());
+    }
+}
+
+fn showFailure(v: c.Ptr, uri: c.Str, reason: []const u8, offer_http: bool) void {
+    const html = pages.failure(a, std.mem.span(uri), reason, offer_http) catch oom();
+    defer a.free(html);
+    const z = join(&.{html});
+    defer a.free(z);
+    c.g_object_set_data(v, "failed", v); // 失敗した読み込みは履歴に残さない
+    c.webkit_web_view_load_alternate_html(v, z, uri, null);
+}
+
+fn onLoadFailed(v: c.Ptr, _: c_int, uri: c.Str, e: *c.GError, _: c.Opt) callconv(.c) c_int {
+    // 利用者による中止と、ダウンロードへの切り替えは失敗ではない
+    if (e.domain == c.webkit_network_error_quark() and e.code == 302) return 1;
+    if (e.domain == c.webkit_policy_error_quark() and e.code == 102) return 1;
+    showFailure(v, uri, std.mem.span(e.message), true);
+    return 1;
+}
+
+fn onTlsFailed(v: c.Ptr, uri: c.Str, _: c.Ptr, _: c_int, _: c.Opt) callconv(.c) c_int {
+    showFailure(v, uri, "サイトの証明書を確認できません。通信が盗み見られるおそれがあるため、接続を中止しました。", false);
+    return 1;
+}
+
+const Crash = struct { view: c.Ptr, uri: [:0]u8 };
+
+fn onCrashed(v: c.Ptr, _: c_int, _: c.Opt) callconv(.c) void {
+    // 終了の通知の中で読み込むと最初の描画が抜けるので、処理が戻ってから表示する。
+    // それまでに URL が about:blank へ変わるため、ここで控えておく
+    const uri = c.webkit_web_view_get_uri(v) orelse return;
+    const x = a.create(Crash) catch oom();
+    x.* = .{ .view = c.g_object_ref(v), .uri = join(&.{std.mem.span(uri)}) };
+    _ = c.g_timeout_add(150, showCrash, x);
+}
+
+fn showCrash(data: c.Opt) callconv(.c) c_int {
+    const x: *Crash = @ptrCast(@alignCast(data.?));
+    if (windowOf(x.view) != null) showFailure(x.view, x.uri, "ページの処理が異常終了しました。", false);
+    c.g_object_unref(x.view);
+    a.free(x.uri);
+    a.destroy(x);
+    return 0;
+}
+
+fn onPolicy(v: c.Ptr, d: c.Ptr, kind: c_int, _: c.Opt) callconv(.c) c_int {
+    if (kind == 2) {
+        if (c.webkit_response_policy_decision_is_mime_type_supported(d) != 0) return 0;
+        c.webkit_policy_decision_download(d);
+        return 1;
+    }
+    if (kind != 0) return 0;
+    const w = windowOf(v) orelse return 0;
+    const action = c.webkit_navigation_policy_decision_get_navigation_action(d);
+    const uri = c.webkit_uri_request_get_uri(c.webkit_navigation_action_get_request(action));
+    const s = std.mem.span(uri);
+    const scheme = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse 0];
+    const known = [_][]const u8{ "http", "https", "about", "blob", "data", "file", "saguri", "kagari", "javascript", "webkit" };
+    for (known) |k| {
+        if (std.ascii.eqlIgnoreCase(scheme, k)) break;
+    } else {
+        // mailto: や magnet: は対応するアプリに渡す。勝手な起動を防ぐため操作があったときだけ
+        c.webkit_policy_decision_ignore(d);
+        if (c.webkit_navigation_action_is_user_gesture(action) != 0) {
+            const l = c.gtk_uri_launcher_new(uri);
+            c.gtk_uri_launcher_launch(l, w.gtk, null, null, null);
+            c.g_object_unref(l);
+        }
+        return 1;
+    }
+    const button = c.webkit_navigation_action_get_mouse_button(action);
+    const ctrl = c.webkit_navigation_action_get_modifiers(action) & (1 << 2) != 0;
+    if (button == 2 or (button == 1 and ctrl)) {
+        c.webkit_policy_decision_ignore(d);
+        _ = w.addTab(uri, false);
+        return 1;
+    }
+    return 0;
+}
+
+fn onCreate(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) c.Opt {
+    const w = windowOf(v) orelse return null;
+    const n = c.g_object_new(
+        c.webkit_web_view_get_type(),
+        "related-view",
+        v,
+        "settings",
+        app.settings,
+        "user-content-manager",
+        app.content,
+        @as(?*anyopaque, null),
+    );
+    w.attach(n, true);
+    return n;
+}
+
+fn onEnterFullscreen(v: c.Ptr, _: c.Opt) callconv(.c) c_int {
+    if (windowOf(v)) |w| c.gtk_notebook_set_show_tabs(w.book, 0);
+    return 0;
+}
+
+fn onLeaveFullscreen(v: c.Ptr, _: c.Opt) callconv(.c) c_int {
+    if (windowOf(v)) |w| c.gtk_notebook_set_show_tabs(w.book, 1);
+    return 0;
+}
+
+fn onPermission(v: c.Ptr, req: c.Ptr, _: c.Opt) callconv(.c) c_int {
+    const w = windowOf(v) orelse return 0;
+    const kinds = [_][2][:0]const u8{
+        .{ "WebKitGeolocationPermissionRequest", "現在地の利用" },
+        .{ "WebKitNotificationPermissionRequest", "通知の表示" },
+        .{ "WebKitUserMediaPermissionRequest", "カメラ・マイク・画面の利用" },
+        .{ "WebKitDeviceInfoPermissionRequest", "接続されたカメラとマイクの一覧の取得" },
+        .{ "WebKitClipboardPermissionRequest", "クリップボードの読み取り" },
+        .{ "WebKitPointerLockPermissionRequest", "マウスポインターの固定" },
+        .{ "WebKitMediaKeySystemPermissionRequest", "保護された動画の再生" },
+        .{ "WebKitWebsiteDataAccessPermissionRequest", "他のサイト内での Cookie の利用" },
+    };
+    const name = std.mem.span(c.g_type_name_from_instance(req));
+    const what = for (kinds) |k| {
+        if (std.mem.eql(u8, k[0], name)) break k[1];
+    } else {
+        c.webkit_permission_request_deny(req);
+        return 1;
+    };
+    const uri: []const u8 = if (c.webkit_web_view_get_uri(v)) |u| std.mem.span(u) else "";
+    const text = join(&.{ address.host(uri), " が「", what, "」を求めています。" });
+    defer a.free(text);
+    ask(w, "このサイトに許可しますか？", text, "許可", onPermissionAnswer, c.g_object_ref(req));
+    return 1;
+}
+
+fn onPermissionAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (c.gtk_alert_dialog_choose_finish(dialog.?, r, null) == 1) {
+        c.webkit_permission_request_allow(data.?);
+    } else {
+        c.webkit_permission_request_deny(data.?);
+    }
+    c.g_object_unref(data.?);
+}
+
+/// 「やめる」と yes の 2 択。yes が選ばれると番号 1 が返る。
+fn ask(w: *Window, title: c.Str, detail: c.Str, yes: c.Str, done: c.AsyncReady, data: c.Opt) void {
+    const d = c.gtk_alert_dialog_new("%s", title);
+    c.gtk_alert_dialog_set_detail(d, detail);
+    const buttons = [_]?c.Str{ "やめる", yes, null };
+    c.gtk_alert_dialog_set_buttons(d, &buttons);
+    c.gtk_alert_dialog_set_cancel_button(d, 0);
+    c.gtk_alert_dialog_set_default_button(d, 0);
+    c.gtk_alert_dialog_choose(d, w.gtk, null, done, data);
+    c.g_object_unref(d);
+}
+
+// ---------------------------------------------------------------------------
+// 通知とダウンロード
+
+fn onStatusTimer(data: c.Opt) callconv(.c) c_int {
+    const w = Window.from(data);
+    w.status_timer = 0;
+    c.gtk_widget_set_visible(w.status, 0);
+    return 0;
+}
+
+fn onStatusClose(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    Window.from(data).hideStatus();
+}
+
+fn onStatusOpen(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    const file = c.g_file_new_for_path(w.status_path orelse return);
+    const l = c.gtk_file_launcher_new(file);
+    c.gtk_file_launcher_open_containing_folder(l, w.gtk, null, null, null);
+    c.g_object_unref(l);
+    c.g_object_unref(file);
+}
+
+fn frontWindow() ?*Window {
+    const active = c.gtk_application_get_active_window(app.gtk);
+    for (app.windows.items) |w| if (active == w.gtk) return w;
+    return if (app.windows.items.len > 0) app.windows.items[0] else null;
+}
+
+fn onDownload(_: c.Ptr, d: c.Ptr, _: c.Opt) callconv(.c) void {
+    c.g_application_hold(app.gtk); // ウィンドウを閉じても、終わるまでは続ける
+    c.connect(d, "decide-destination", &onDestination, null);
+    c.connect(d, "notify::estimated-progress", &onDownloadProgress, null);
+    c.connect(d, "failed", &onDownloadFailed, null);
+    c.connect(d, "finished", &onDownloadFinished, null);
+}
+
+fn onDestination(d: c.Ptr, suggested: c.Str, _: c.Opt) callconv(.c) c_int {
+    // サーバーが付けた名前なので、フォルダの指定や隠しファイル名を取り除く
+    var name = join(&.{std.mem.trim(u8, std.mem.span(suggested), " .")});
+    defer a.free(name);
+    for (name) |*ch| if (ch.* == '/' or ch.* < 0x20) {
+        ch.* = '_';
+    };
+    if (name.len == 0) {
+        a.free(name);
+        name = join(&.{"download"});
+    }
+    const special = c.g_get_user_special_dir(2);
+    const home = std.mem.span(c.g_get_home_dir());
+    const dir = if (special) |s| join(&.{std.mem.span(s)}) else join(&.{ home, "/Downloads" });
+    defer a.free(dir);
+    _ = c.g_mkdir_with_parents(dir, 0o755);
+
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
+    const stem = if (std.mem.endsWith(u8, name[0..dot], ".tar")) dot - 4 else dot;
+    var path = join(&.{ dir, "/", name });
+    var n: u32 = 1;
+    while (c.g_file_test(path, 1 << 4) != 0) : (n += 1) { // 同名のファイルは上書きしない
+        var num: [16]u8 = undefined;
+        const tag = std.fmt.bufPrint(&num, " ({d})", .{n}) catch unreachable;
+        a.free(path);
+        path = join(&.{ dir, "/", name[0..stem], tag, name[stem..] });
+    }
+    defer a.free(path);
+    c.webkit_download_set_destination(d, path);
+    return 1;
+}
+
+fn baseName(d: c.Ptr) []const u8 {
+    const p = std.mem.span(c.webkit_download_get_destination(d) orelse return "ファイル");
+    return p[(std.mem.lastIndexOfScalar(u8, p, '/') orelse return p) + 1 ..];
+}
+
+fn onDownloadProgress(d: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    const w = frontWindow() orelse return;
+    var num: [16]u8 = undefined;
+    const pct: u32 = @intFromFloat(std.math.clamp(c.webkit_download_get_estimated_progress(d), 0, 1) * 100);
+    const text = join(&.{ "ダウンロード中 ", std.fmt.bufPrint(&num, "{d}% ", .{pct}) catch unreachable, baseName(d) });
+    defer a.free(text);
+    w.sayFor(text, 0);
+}
+
+fn onDownloadFailed(d: c.Ptr, e: *c.GError, _: c.Opt) callconv(.c) void {
+    c.g_object_set_data(d, "failed", d);
+    const w = frontWindow() orelse return;
+    const text = join(&.{ "ダウンロードできませんでした: ", baseName(d), "（", std.mem.span(e.message), "）" });
+    defer a.free(text);
+    w.sayFor(text, 0);
+}
+
+fn onDownloadFinished(d: c.Ptr, _: c.Opt) callconv(.c) void {
+    defer c.g_application_release(app.gtk);
+    if (c.g_object_get_data(d, "failed") != null) return;
+    const w = frontWindow() orelse return;
+    const text = join(&.{ "ダウンロードしました: ", baseName(d) });
+    defer a.free(text);
+    w.sayFor(text, 0);
+    if (w.status_path) |p| a.free(p);
+    w.status_path = join(&.{std.mem.span(c.webkit_download_get_destination(d) orelse return)});
+    c.gtk_widget_set_visible(w.status_open, 1);
+}
+
+// ---------------------------------------------------------------------------
+// ページ内検索
+
+fn onFindChanged(e: c.Ptr, data: c.Opt) callconv(.c) void {
+    const v = Window.from(data).view() orelse return;
+    const f = c.webkit_web_view_get_find_controller(v);
+    const text = c.gtk_editable_get_text(e);
+    if (text[0] == 0) return c.webkit_find_controller_search_finish(f);
+    c.webkit_find_controller_search(f, text, 1 | 1 << 4, 1000); // 大文字小文字を区別せず、端で折り返す
+}
+
+fn onFindNext(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (Window.from(data).view()) |v| c.webkit_find_controller_search_next(c.webkit_web_view_get_find_controller(v));
+}
+
+fn onFindPrevious(_: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (Window.from(data).view()) |v| c.webkit_find_controller_search_previous(c.webkit_web_view_get_find_controller(v));
+}
+
+fn onFindToggled(_: c.Ptr, _: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (Window.from(data).view()) |v| c.webkit_find_controller_search_finish(c.webkit_web_view_get_find_controller(v));
+}
+
+// ---------------------------------------------------------------------------
+// 操作 (メニューとショートカット)
+
+const Handler = *const fn (*Window) void;
+
+const actions = [_]struct { c.Str, Handler }{
+    .{ "new-tab", struct {
+        fn f(w: *Window) void {
+            _ = w.addTab(engine.home, true);
+            _ = c.gtk_widget_grab_focus(w.entry);
+        }
+    }.f },
+    .{ "new-window", struct {
+        fn f(_: *Window) void {
+            openWindow(false);
+        }
+    }.f },
+    .{ "private-window", struct {
+        fn f(_: *Window) void {
+            openWindow(true);
+        }
+    }.f },
+    .{ "close-tab", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| w.closeTab(v);
+        }
+    }.f },
+    .{ "reopen-tab", struct {
+        fn f(w: *Window) void {
+            const uri = app.closed.pop() orelse return w.say("開き直せるタブはありません");
+            defer a.free(uri);
+            _ = w.addTab(uri, true);
+        }
+    }.f },
+    .{ "next-tab", struct {
+        fn f(w: *Window) void {
+            w.step(1);
+        }
+    }.f },
+    .{ "previous-tab", struct {
+        fn f(w: *Window) void {
+            w.step(-1);
+        }
+    }.f },
+    .{ "address", struct {
+        fn f(w: *Window) void {
+            _ = c.gtk_widget_grab_focus(w.entry);
+            c.gtk_editable_select_region(w.entry, 0, -1);
+        }
+    }.f },
+    .{ "back", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_view_go_back(v);
+        }
+    }.f },
+    .{ "forward", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_view_go_forward(v);
+        }
+    }.f },
+    .{ "reload", struct {
+        fn f(w: *Window) void {
+            const v = w.view() orelse return;
+            if (c.webkit_web_view_is_loading(v) != 0) c.webkit_web_view_stop_loading(v) else c.webkit_web_view_reload(v);
+        }
+    }.f },
+    .{ "reload-all", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_view_reload_bypass_cache(v);
+        }
+    }.f },
+    .{ "home", struct {
+        fn f(w: *Window) void {
+            w.navigate(engine.home);
+        }
+    }.f },
+    .{ "bookmark", toggleBookmark },
+    .{ "bookmarks", struct {
+        fn f(w: *Window) void {
+            _ = w.addTab("kagari://app/bookmarks", true);
+        }
+    }.f },
+    .{ "history", struct {
+        fn f(w: *Window) void {
+            _ = w.addTab("kagari://app/history", true);
+        }
+    }.f },
+    .{ "find", struct {
+        fn f(w: *Window) void {
+            c.gtk_search_bar_set_search_mode(w.find_bar, 1);
+            _ = c.gtk_widget_grab_focus(w.find_entry);
+        }
+    }.f },
+    .{ "find-next", struct {
+        fn f(w: *Window) void {
+            onFindNext(w.find_entry, w);
+        }
+    }.f },
+    .{ "find-previous", struct {
+        fn f(w: *Window) void {
+            onFindPrevious(w.find_entry, w);
+        }
+    }.f },
+    .{ "zoom-in", struct {
+        fn f(w: *Window) void {
+            zoom(w, 1.1);
+        }
+    }.f },
+    .{ "zoom-out", struct {
+        fn f(w: *Window) void {
+            zoom(w, 1.0 / 1.1);
+        }
+    }.f },
+    .{ "zoom-reset", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_view_set_zoom_level(v, 1);
+        }
+    }.f },
+    .{ "fullscreen", struct {
+        fn f(w: *Window) void {
+            if (c.gtk_window_is_fullscreen(w.gtk) != 0) c.gtk_window_unfullscreen(w.gtk) else c.gtk_window_fullscreen(w.gtk);
+        }
+    }.f },
+    .{ "print", struct {
+        fn f(w: *Window) void {
+            const op = c.webkit_print_operation_new(w.view() orelse return);
+            _ = c.webkit_print_operation_run_dialog(op, w.gtk);
+            c.g_object_unref(op);
+        }
+    }.f },
+    .{ "inspect", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_inspector_show(c.webkit_web_view_get_inspector(v));
+        }
+    }.f },
+    .{ "index-page", indexPage },
+    .{ "index-site", indexSite },
+    .{ "index-folder", indexFolder },
+    .{ "clear-data", clearData },
+};
+
+const accels = [_][3]c.Str{
+    .{ "win.new-tab", "<Control>t", "" },
+    .{ "win.new-window", "<Control>n", "" },
+    .{ "win.private-window", "<Control><Shift>n", "" },
+    .{ "win.close-tab", "<Control>w", "" },
+    .{ "win.reopen-tab", "<Control><Shift>t", "" },
+    .{ "win.next-tab", "<Control>Tab", "<Control>Page_Down" },
+    .{ "win.previous-tab", "<Control><Shift>Tab", "<Control>Page_Up" },
+    .{ "win.address", "<Control>l", "F6" },
+    .{ "win.back", "<Alt>Left", "" },
+    .{ "win.forward", "<Alt>Right", "" },
+    .{ "win.reload", "<Control>r", "F5" },
+    .{ "win.reload-all", "<Control><Shift>r", "" },
+    .{ "win.home", "<Alt>Home", "" },
+    .{ "win.bookmark", "<Control>d", "" },
+    .{ "win.bookmarks", "<Control><Shift>o", "" },
+    .{ "win.history", "<Control>h", "" },
+    .{ "win.find", "<Control>f", "" },
+    .{ "win.find-next", "<Control>g", "F3" },
+    .{ "win.find-previous", "<Control><Shift>g", "<Shift>F3" },
+    .{ "win.zoom-in", "<Control>plus", "<Control>semicolon" },
+    .{ "win.zoom-out", "<Control>minus", "" },
+    .{ "win.zoom-reset", "<Control>0", "" },
+    .{ "win.fullscreen", "F11", "" },
+    .{ "win.print", "<Control>p", "" },
+    .{ "win.inspect", "F12", "<Control><Shift>i" },
+    .{ "win.index-page", "<Control><Shift>s", "" },
+};
+
+fn installActions(w: *Window) void {
+    inline for (actions) |x| {
+        const act = c.g_simple_action_new(x[0], null);
+        const cb = struct {
+            fn call(_: c.Ptr, _: c.Opt, data: c.Opt) callconv(.c) void {
+                x[1](Window.from(data));
+            }
+        }.call;
+        c.connect(act, "activate", &cb, w);
+        c.g_action_map_add_action(w.gtk, act);
+        c.g_object_unref(act);
+    }
+    const ads = c.g_simple_action_new_stateful("block-ads", null, c.g_variant_new_boolean(@intFromBool(app.block_ads)));
+    c.connect(ads, "activate", &onToggleAds, w);
+    c.g_action_map_add_action(w.gtk, ads);
+    c.g_object_unref(ads);
+}
+
+fn buildMenu() c.Ptr {
+    const sections = [_][]const [2]c.Str{
+        &.{ .{ "新しいタブ", "win.new-tab" }, .{ "新しいウィンドウ", "win.new-window" }, .{ "新しいプライベートウィンドウ", "win.private-window" } },
+        &.{ .{ "このページを索引に追加", "win.index-page" }, .{ "このサイトを巡回…", "win.index-site" }, .{ "フォルダを索引に追加…", "win.index-folder" } },
+        &.{ .{ "ブックマーク", "win.bookmarks" }, .{ "履歴", "win.history" }, .{ "閉じたタブを開く", "win.reopen-tab" } },
+        &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" } },
+        &.{ .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
+    };
+    const menu = c.g_menu_new();
+    for (sections) |items| {
+        const s = c.g_menu_new();
+        for (items) |i| c.g_menu_append(s, i[0], i[1]);
+        c.g_menu_append_section(menu, null, s);
+        c.g_object_unref(s);
+    }
+    return menu;
+}
+
+fn openWindow(private: bool) void {
+    const w = Window.open(private);
+    _ = w.addTab(engine.home, true);
+    c.gtk_window_present(w.gtk);
+    _ = c.gtk_widget_grab_focus(w.entry);
+}
+
+fn zoom(w: *Window, by: f64) void {
+    const v = w.view() orelse return;
+    c.webkit_web_view_set_zoom_level(v, std.math.clamp(c.webkit_web_view_get_zoom_level(v) * by, 0.3, 5));
+}
+
+fn toggleBookmark(w: *Window) void {
+    const v = w.view() orelse return;
+    const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse return);
+    if (!address.isWeb(uri)) return;
+    if (app.bookmarks.has(uri)) {
+        app.bookmarks.remove(uri);
+        w.say("ブックマークから外しました");
+    } else {
+        const title = if (c.webkit_web_view_get_title(v)) |t| std.mem.span(t) else "";
+        app.bookmarks.put(uri, title, now()) catch oom();
+        w.say("ブックマークに追加しました");
+    }
+    saveStore(&app.bookmarks, "/bookmarks.tsv", std.math.maxInt(usize));
+    w.show(v);
+}
+
+fn onToggleAds(act: c.Ptr, _: c.Opt, data: c.Opt) callconv(.c) void {
+    app.block_ads = !app.block_ads;
+    c.g_simple_action_set_state(act, c.g_variant_new_boolean(@intFromBool(app.block_ads)));
+    c.webkit_user_content_manager_remove_all_filters(app.content);
+    if (app.block_ads) {
+        if (app.filter) |f| c.webkit_user_content_manager_add_filter(app.content, f);
+        const path = join(&.{ app.config_dir, "/adblock-off" });
+        defer a.free(path);
+        _ = c.g_unlink(path);
+    } else {
+        writeFile(app.config_dir, "/adblock-off", "");
+    }
+    Window.from(data).say(if (app.block_ads) "広告ブロックを有効にしました。再読み込みすると反映されます。" else "広告ブロックを無効にしました。再読み込みすると反映されます。");
+}
+
+fn clearData(w: *Window) void {
+    ask(w, "閲覧データを消去しますか？", "履歴、Cookie、キャッシュ、サイトの保存データをすべて消します。多くのサイトでログインし直す必要があります。ブックマークと検索エンジンの索引は残ります。", "消去", onClearAnswer, w);
+}
+
+fn onClearAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    if (c.gtk_alert_dialog_choose_finish(dialog.?, r, null) != 1) return;
+    app.history.clear();
+    writeFile(app.data_dir, history_file, "");
+    while (app.closed.pop()) |u| a.free(u);
+    const m = c.webkit_network_session_get_website_data_manager(app.session);
+    c.webkit_website_data_manager_clear(m, (1 << 12) - 1, 0, null, null, null);
+    if (Window.alive(data)) |w| w.say("閲覧データを消去しました");
+}
+
+// ---------------------------------------------------------------------------
+// 検索エンジンへの追加
+
+fn onJobDone(ctx: c.Opt, _: bool, message: []const u8) void {
+    const w = Window.alive(ctx) orelse frontWindow() orelse return;
+    w.sayFor(message, 0);
+}
+
+fn currentWebUri(w: *Window) ?c.Str {
+    const uri = c.webkit_web_view_get_uri(w.view() orelse return null) orelse return null;
+    if (address.isWeb(std.mem.span(uri))) return uri;
+    w.say("Web ページを開いてから選んでください");
+    return null;
+}
+
+const PageCopy = struct { win: *Window, uri: [:0]u8 };
+
+fn indexPage(w: *Window) void {
+    const uri = currentWebUri(w) orelse return;
+    const p = a.create(PageCopy) catch oom();
+    p.* = .{ .win = w, .uri = join(&.{std.mem.span(uri)}) };
+    // ページ側のスクリプトに書き換えられないよう、独立した実行環境で読む
+    c.webkit_web_view_evaluate_javascript(w.view().?, "document.documentElement.outerHTML", -1, "kagari", null, null, onPageHtml, p);
+}
+
+fn onPageHtml(v: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const p: *PageCopy = @ptrCast(@alignCast(data.?));
+    defer {
+        a.free(p.uri);
+        a.destroy(p);
+    }
+    const value = c.webkit_web_view_evaluate_javascript_finish(v.?, r, null) orelse
+        return onJobDone(p.win, false, "ページの内容を読めませんでした");
+    defer c.g_object_unref(value);
+    const html = c.jsc_value_to_string(value);
+    defer c.g_free(html);
+    engine.run(&.{ "add", "--url", p.uri }, std.mem.span(html), p.win, onJobDone);
+}
+
+const SiteCrawl = struct { win: *Window, uri: [:0]u8 };
+
+fn indexSite(w: *Window) void {
+    const uri = std.mem.span(currentWebUri(w) orelse return);
+    const s = a.create(SiteCrawl) catch oom();
+    s.* = .{ .win = w, .uri = join(&.{uri}) };
+    const detail = join(&.{ address.host(uri), " の中でこのページからリンクをたどり、最大 200 ページを索引に加えます。相手に負担をかけないよう 1 秒に 1 ページずつ取得するので、数分かかります。その間も閲覧は続けられます。" });
+    defer a.free(detail);
+    ask(w, "このサイトを巡回しますか？", detail, "巡回する", onCrawlAnswer, s);
+}
+
+fn onCrawlAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const s: *SiteCrawl = @ptrCast(@alignCast(data.?));
+    defer {
+        a.free(s.uri);
+        a.destroy(s);
+    }
+    if (c.gtk_alert_dialog_choose_finish(dialog.?, r, null) != 1) return;
+    if (Window.alive(s.win)) |w| {
+        const text = join(&.{ "巡回しています: ", address.host(s.uri) });
+        defer a.free(text);
+        w.sayFor(text, 0);
+    }
+    engine.run(&.{ "crawl", "--quiet", "--max", "200", s.uri }, null, s.win, onJobDone);
+}
+
+fn indexFolder(w: *Window) void {
+    const d = c.gtk_file_dialog_new();
+    c.gtk_file_dialog_set_title(d, "索引に加えるフォルダ");
+    c.gtk_file_dialog_select_folder(d, w.gtk, null, onFolder, w);
+    c.g_object_unref(d);
+}
+
+fn onFolder(d: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const file = c.gtk_file_dialog_select_folder_finish(d.?, r, null) orelse return;
+    defer c.g_object_unref(file);
+    const path = c.g_file_get_path(file) orelse return;
+    defer c.g_free(path);
+    if (Window.alive(data)) |w| w.sayFor("フォルダの文書を読んでいます…", 0);
+    engine.run(&.{ "index", path }, null, data, onJobDone);
+}
+
+// ---------------------------------------------------------------------------
+
+export fn main(argc: c_int, argv: [*]?[*:0]u8) c_int {
+    c.g_set_prgname(app_id);
+    c.g_set_application_name("kagari");
+    app.gtk = c.gtk_application_new(app_id, 1 << 3); // HANDLES_COMMAND_LINE
+    c.connect(app.gtk, "startup", &onStartup, null);
+    c.connect(app.gtk, "command-line", &onCommandLine, null);
+    c.connect(app.gtk, "shutdown", &onShutdown, null);
+    return c.g_application_run(app.gtk, argc, argv);
+}

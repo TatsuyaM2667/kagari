@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=kagari
+GenericName=Web Browser
+GenericName[ja]=ウェブブラウザ
+Comment=Browse the web with your own search engine
+Comment[ja]=自分の検索エンジンを備えたブラウザ
+Exec=kagari %U
+Icon=io.github.kagari.Kagari
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=io.github.kagari.Kagari
+Actions=private;
+
+[Desktop Action private]
+Name=New Private Window
+Name[ja]=新しいプライベートウィンドウ
+Exec=kagari --private

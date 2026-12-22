@@ -1,0 +1,4 @@
+build/
+.toolchain/
+search/saguri/ui/ui.wasm
+*.pkg.tar.*

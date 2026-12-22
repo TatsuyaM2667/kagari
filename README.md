@@ -10,7 +10,9 @@ saguri は自分でページを巡回し、自分の PC に索引を作ります
 | 検索画面の強調表示 | Odin → WebAssembly | `search/wasm/` |
 | 文字列検索、小文字化、BM25 の計算 | x86-64 アセンブラ (SSE2) | `asm/` |
 
-ページの描画には WebKitGTK 6.0 を使います。ドキュメントサイトは `site/` にあり、`make site` で作れます。
+ページの描画には WebKitGTK 6.0 を使います。
+
+ドキュメント: https://kagari-etd.pages.dev （ソースは `site/`、`make site` で作れます）
 
 ## 入れ方
 

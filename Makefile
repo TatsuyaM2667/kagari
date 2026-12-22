@@ -29,6 +29,8 @@ SEARCH = search/saguri/charset.odin search/saguri/crawl.odin search/saguri/fetch
 	search/saguri/index.odin search/saguri/kernels.odin search/saguri/libc.odin search/saguri/local.odin \
 	search/saguri/main.odin search/saguri/query.odin search/saguri/robots.odin search/saguri/segment.odin \
 	search/saguri/serve.odin search/saguri/url.odin search/saguri/ui/ui.css search/saguri/ui/ui.js search/saguri/ui/icon.svg
+SITE = site/wasm/site.odin site/wasm/markdown.odin site/docs/install.md site/docs/browser.md site/docs/search.md \
+	site/docs/cli.md site/docs/internals.md site/docs/limits.md site/docs/develop.md
 
 all: $(B)/kagari $(B)/saguri
 
@@ -61,7 +63,20 @@ $(B)/kagari.o: $(BROWSER) $(B)/.dir
 $(B)/kagari: $(B)/kagari.o $(B)/kernels.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(B)/kagari.o $(B)/kernels.o -o $@ `$(PKG_CONFIG) --libs webkitgtk-6.0`
 
-test: test-browser test-search test-crawl
+# ドキュメントサイト
+site: $(SITE) $(TEXT) $(B)/.dir
+	mkdir -p site/dist
+	cp site/public/* site/dist/
+	$(ODIN) build site/wasm -target:freestanding_wasm32 -build-mode:obj -no-entry-point -o:size -out:$(B)/site.o
+	$(ZIG) wasm-ld --no-entry --export-dynamic --strip-all $(B)/site.o -o site/dist/site.wasm
+
+site/node_modules/.package-lock.json: site/package.json site/package-lock.json
+	cd site && npm ci
+
+site-deploy: site site/node_modules/.package-lock.json
+	cd site && npx wrangler pages deploy
+
+test: test-browser test-search test-crawl test-site
 
 test-browser: $(B)/kernels.o
 	python3 tests/check_externs.py
@@ -71,6 +86,9 @@ test-browser: $(B)/kernels.o
 test-search: $(B)/kernels.o search/saguri/ui/ui.wasm
 	$(ODIN) test tests/text -out:$(B)/test-text
 	$(ODIN) test tests/saguri -out:$(B)/test-saguri -extra-linker-flags:"$(B)/kernels.o `$(PKG_CONFIG) --libs libcurl`"
+
+test-site: $(B)/.dir
+	$(ODIN) test tests/site -out:$(B)/test-site
 
 test-crawl: $(B)/saguri
 	python3 tests/crawl_test.py $(B)/saguri
@@ -88,6 +106,6 @@ uninstall:
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP).svg
 
 clean:
-	rm -rf $(B) search/saguri/ui/ui.wasm
+	rm -rf $(B) search/saguri/ui/ui.wasm site/dist
 
-.PHONY: all toolchain test test-browser test-search test-crawl install uninstall clean
+.PHONY: all toolchain site site-deploy test test-browser test-search test-crawl test-site install uninstall clean

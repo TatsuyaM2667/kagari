@@ -1,0 +1,45 @@
+# 開発
+
+## テスト
+
+Python 3 と clang が必要です。ビルドだけなら不要です。
+
+```sh
+make test
+```
+
+次のことを確かめます。
+
+- アセンブラと移植版の結果が一致すること
+- `browser/src/c.zig` の宣言が、実際のヘッダーと一致すること
+- 手元の HTTP サーバーを正しく巡回できること
+- 検索と更新を同時に行っても、索引が壊れないこと
+
+## フォルダの構成
+
+| 場所 | 内容 |
+|---|---|
+| `browser/` | ブラウザ本体（Zig） |
+| `search/text/` | 文字の正規化と語の区切り（Odin） |
+| `search/saguri/` | 検索エンジン（Odin） |
+| `search/wasm/` | 検索画面の強調表示（Odin） |
+| `asm/` | 高速化した処理（x86-64） |
+| `site/` | このサイト |
+| `packaging/arch/` | Arch の PKGBUILD |
+| `tests/` | テスト |
+
+## このサイト
+
+文書は `site/docs/` の Markdown です。Odin で書いた `site/wasm/` に埋め込み、ページの表示も検索も WebAssembly が行います。
+
+```sh
+make site
+```
+
+`site/dist/` にできたファイルを、Cloudflare Pages に公開します。
+
+```sh
+make site-deploy
+```
+
+新しいページを加えるときは、`site/docs/` に文書を置き、`site/wasm/site.odin` の一覧に 1 行足します。

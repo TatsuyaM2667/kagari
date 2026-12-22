@@ -2,3 +2,6 @@ build/
 .toolchain/
 search/saguri/ui/ui.wasm
 *.pkg.tar.*
+site/dist/
+site/node_modules/
+site/.wrangler/

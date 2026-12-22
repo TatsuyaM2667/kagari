@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>kagari — Linux のブラウザと独自の検索エンジン</title>
+<meta name="description" content="Arch Linux と Chimera Linux 向けのブラウザ kagari と、自分で集めたページだけを探す検索エンジン saguri のドキュメント。">
+<meta name="theme-color" content="#17332f">
+<meta property="og:title" content="kagari">
+<meta property="og:description" content="Linux のブラウザと、独自の検索エンジン saguri">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<link rel="preload" href="/site.wasm" as="fetch" crossorigin>
+<script src="/route.js"></script>
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">本文へ</a>
+<header>
+  <a class="logo" href="/"><img src="/icon.svg" alt="" width="32" height="32">kagari</a>
+  <form class="find" role="search">
+    <input id="q" type="search" placeholder="ドキュメントを検索" aria-label="ドキュメントを検索" autocomplete="off" aria-controls="hits">
+    <ul id="hits" hidden></ul>
+  </form>
+  <nav aria-label="おもなリンク"><a href="/install">入れ方</a><a href="/browser">使い方</a><a href="https://github.com/TatsuyaM2667/kagari">GitHub</a></nav>
+</header>
+
+<noscript><p class="note">文書の表示には JavaScript と WebAssembly を使います。<a href="https://github.com/TatsuyaM2667/kagari/tree/main/site/docs">GitHub でも読めます</a>。</p></noscript>
+
+<main id="home">
+  <section class="hero">
+    <svg viewBox="0 0 1200 640" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+      <defs>
+        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0c1f1e"/><stop offset="1" stop-color="#24504a"/></linearGradient>
+        <linearGradient id="water" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d443f"/><stop offset="1" stop-color="#0b1c1b"/></linearGradient>
+        <radialGradient id="glow"><stop offset="0" stop-color="#f0803c" stop-opacity=".62"/><stop offset=".45" stop-color="#f0803c" stop-opacity=".17"/><stop offset="1" stop-color="#f0803c" stop-opacity="0"/></radialGradient>
+        <linearGradient id="fire" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e2602a"/><stop offset="1" stop-color="#f6a04d"/></linearGradient>
+      </defs>
+      <path fill="url(#sky)" d="M0 0h1200v470H0z"/>
+      <path fill="#2b5a52" d="M0 372c120-46 210-88 330-70s170 52 290 20 210-96 330-74 170 60 250 48v180H0z"/>
+      <path fill="#1c413b" d="M0 420c140-30 260-54 420-28s250 26 380-4 270-40 400-10v100H0z"/>
+      <path fill="#12302c" d="M0 452c90-22 170-20 260-6s210 18 330 6 300-22 610 2v24H0z"/>
+      <path fill="url(#water)" d="M0 470h1200v170H0z"/>
+      <g transform="translate(118 88) scale(.87)">
+      <circle cx="905" cy="270" r="330" fill="url(#glow)"/>
+      <g fill="#f0803c">
+        <path opacity=".75" d="M842 486h126l-16 7h-92zM856 504h100l-22 7h-62zM834 522h138l-28 8h-84zM862 542h84l-14 7h-58zM846 562h116l-30 8h-58zM872 584h62l-12 7h-40z"/>
+        <path opacity=".4" d="M770 494h52l-10 5h-34zM990 512h60l-14 5h-36zM760 548h58l-12 6h-38zM996 566h48l-10 5h-30z"/>
+      </g>
+      <path fill="#ffe3a8" opacity=".85" d="M880 488h50l-10 5h-32zM886 524h40l-8 5h-24zM890 564h30l-6 5h-18z"/>
+      <path stroke="#081413" stroke-width="13" stroke-linecap="round" d="M905 372v170M905 384l-62 142M905 384l62 142"/>
+      <path stroke="#c96a35" stroke-width="3" stroke-linecap="round" d="M909 376v90M901 392l-34 78"/>
+      <path fill="url(#fire)" d="M900 42c12 52 82 78 82 158a77 77 0 0 1-154 4c0-36 18-52 34-76 8 16 16 26 26 27-4-42-6-78 12-113z"/>
+      <path fill="#f9b75f" d="M912 118c6 36 46 56 46 102a53 53 0 0 1-106 2c0-26 14-38 24-54 6 10 12 16 19 17-2-26 0-46 17-67z"/>
+      <path fill="#ffe9ba" d="M905 186c8 26 30 36 30 60a30 30 0 0 1-60 0c0-20 24-34 30-60z"/>
+      <path fill="#33180d" d="M826 256l152-10 8 15-156 12zM836 280l140-24 6 13-140 26z"/>
+      <g fill="none" stroke="#081413" stroke-width="9" stroke-linecap="round"><path d="M812 236c6 84 40 136 93 136s87-52 93-136M850 262c4 60 22 96 44 108M960 262c-4 60-22 96-44 108M905 270v100M806 240h198M822 296h166M846 340h118"/></g>
+      <path fill="none" stroke="#f0a05c" stroke-width="2.5" stroke-linecap="round" d="M814 236h182M830 292h150M852 336h106"/>
+      <g fill="#ffc06f"><circle cx="838" cy="96" r="4"/><circle cx="986" cy="118" r="5"/><circle cx="962" cy="58" r="3.5"/><circle cx="866" cy="34" r="3"/><circle cx="1016" cy="72" r="3"/><circle cx="800" cy="152" r="3"/><circle cx="930" cy="16" r="2.5"/></g>
+      </g>
+    </svg>
+    <div>
+      <h1>Linux のブラウザと、<br>自分だけの検索エンジン</h1>
+      <p><b>kagari</b> は Arch Linux と Chimera Linux 向けのブラウザです。組み込みの検索エンジン <b>saguri</b> は、自分で集めたページと PC 内の文書だけを探します。</p>
+      <p class="go"><a href="/install">入れ方を見る</a><a href="/search">検索を試す</a></p>
+    </div>
+  </section>
+
+  <section class="shot">
+    <img src="/screenshot.webp" width="1600" height="1013" alt="kagari で「検索エンジン」を検索した画面。PC 内のメモと Web のページが並び、一致した部分に色が付いている。">
+    <div>
+      <h2>Web と手元の文書を、同じ欄から探す</h2>
+      <p>アドレスバーに語を入れるだけです。巡回したサイトも、フォルダのメモも、一つの結果に並びます。</p>
+      <p>半角カナの「ｴﾝｼﾞﾝ」も「エンジン」で見つかります。全角と半角、カタカナとひらがな、大文字と小文字は区別しません。</p>
+      <p><a href="/search">検索のしかた</a></p>
+      <small>画面の文書は見本です。</small>
+    </div>
+  </section>
+
+  <section class="facts">
+    <div><h2>外部の検索に頼らない</h2><p>巡回も索引も順位付けも、自分の PC で行います。検索した語は外へ送りません。</p></div>
+    <div><h2>数ミリ秒で見つかる</h2><p>3 万文書から 1.5〜4.4 ミリ秒で探します。<a href="/internals#速さ">測り方</a></p></div>
+    <div><h2>広告を止める</h2><p>EasyList などの Adblock Plus 形式の一覧を加えられます。</p></div>
+  </section>
+
+  <section class="made">
+    <h2>4 つの言語で作っています</h2>
+    <dl>
+      <div><dt>Zig</dt><dd>ブラウザ本体。タブ、履歴、広告ブロック</dd></div>
+      <div><dt>Odin</dt><dd>検索エンジン。巡回、索引、順位付け</dd></div>
+      <div><dt>WebAssembly</dt><dd>検索結果の強調表示と、このサイト</dd></div>
+      <div><dt>アセンブラ</dt><dd>文字列検索と点数の計算</dd></div>
+    </dl>
+    <p>このサイトの検索と文書の表示も、saguri と同じ Odin のコードを WebAssembly にして動かしています。<a href="/internals">しくみを読む</a></p>
+  </section>
+
+  <section class="state">
+    <p>バージョン 0.1.0 です。Ubuntu 24.04 で動作を確認しました。Arch Linux と Chimera Linux の実機では、ブラウザ本体の動作をまだ確認していません。<a href="/limits">確認した範囲</a></p>
+  </section>
+</main>
+
+<main id="doc" hidden></main>
+
+<footer><span>kagari 0.1.0</span><a href="https://github.com/TatsuyaM2667/kagari">ソースコード</a><a href="/limits">制限と困ったとき</a></footer>
+</body>
+</html>

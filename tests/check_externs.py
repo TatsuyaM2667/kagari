@@ -5,7 +5,7 @@ import os, re, shlex, subprocess, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "webkitgtk-6.0", "gio-unix-2.0"], text=True))
-src = "#include <webkit/webkit.h>\n#include <gio/gunixsocketaddress.h>\n#include <glib/gstdio.h>\n#include <unistd.h>\n"
+src = "#include <webkit/webkit.h>\n#include <gio/gunixsocketaddress.h>\n#include <glib/gstdio.h>\n#include <unistd.h>\n#include <libsoup/soup.h>\n"
 text = subprocess.run([os.environ.get("CC", "cc"), "-E", "-P", "-xc", "-", *flags], input=src, capture_output=True, text=True, check=True).stdout
 text = re.sub(r"^ *#.*$", "", text, flags=re.M)
 text = re.sub(r"__attribute__\s*\(\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\)", " ", text)

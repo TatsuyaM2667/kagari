@@ -3,6 +3,7 @@ const std = @import("std");
 const c = @import("c.zig");
 const address = @import("address.zig");
 const engine = @import("engine.zig");
+const ext = @import("ext.zig");
 const filter = @import("filter.zig");
 const pages = @import("pages.zig");
 const store = @import("store.zig");
@@ -35,7 +36,6 @@ const App = struct {
     gtk: c.Ptr = undefined,
     session: c.Ptr = undefined,
     settings: c.Ptr = undefined,
-    content: c.Ptr = undefined, // 全タブ共通の広告ブロック設定
     filter: c.Opt = null,
     block_ads: bool = true,
     history: store.Store = undefined,
@@ -47,7 +47,7 @@ const App = struct {
     cache_dir: [:0]u8 = undefined,
 };
 
-var app: App = .{};
+pub var app: App = .{};
 
 fn now() i64 {
     return @divTrunc(c.g_get_real_time(), 1_000_000);
@@ -78,7 +78,6 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
     app.settings = c.webkit_settings_new();
     c.webkit_settings_set_enable_developer_extras(app.settings, 1);
     c.webkit_settings_set_enable_back_forward_navigation_gestures(app.settings, 1);
-    app.content = c.webkit_user_content_manager_new();
 
     const ctx = c.webkit_web_context_get_default();
     const sec = c.webkit_web_context_get_security_manager(ctx);
@@ -90,9 +89,13 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
         c.webkit_security_manager_register_uri_scheme_as_display_isolated(sec, s);
     }
     c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "saguri");
+    c.webkit_web_context_register_uri_scheme(ctx, ext.scheme, ext.onScheme, null, null);
+    c.webkit_security_manager_register_uri_scheme_as_secure(sec, ext.scheme);
+    c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, ext.scheme);
 
     engine.start();
     loadFilters();
+    ext.start();
     c.gtk_window_set_default_icon_name(app_id);
     for (accels) |x| {
         const keys = [_]?c.Str{ x[1], if (x.len > 2 and x[2][0] != 0) x[2] else null, null };
@@ -348,9 +351,20 @@ fn finishFilter(fs: c.Ptr, load: *FilterLoad) void {
     c.g_object_unref(fs);
 }
 
+/// 開いているすべてのタブに、広告ブロックの入り切りを反映する。
+fn applyFilter() void {
+    for (app.windows.items) |w| {
+        for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
+            const m = c.webkit_web_view_get_user_content_manager(c.gtk_notebook_get_nth_page(w.book, @intCast(i)) orelse continue);
+            c.webkit_user_content_manager_remove_all_filters(m);
+            if (app.block_ads) if (app.filter) |f| c.webkit_user_content_manager_add_filter(m, f);
+        }
+    }
+}
+
 fn useFilter(f: c.Ptr) void {
     app.filter = f;
-    if (app.block_ads) c.webkit_user_content_manager_add_filter(app.content, f);
+    if (app.block_ads) applyFilter();
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +406,7 @@ fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
 
 const max_choices = 8;
 
-const Window = struct {
+pub const Window = struct {
     gtk: c.Ptr,
     private: bool,
     session: c.Ptr,
@@ -402,6 +416,7 @@ const Window = struct {
     forward: c.Ptr,
     reload: c.Ptr,
     star: c.Ptr,
+    extensions: c.Ptr,
     popover: c.Ptr,
     choices: c.Ptr,
     choice_uris: [max_choices]?[:0]u8 = @splat(null),
@@ -416,11 +431,11 @@ const Window = struct {
     editing: bool = false, // 利用者が入力欄を編集中
     closing: bool = false,
 
-    fn open(private: bool) *Window {
+    pub fn open(private: bool) *Window {
         const w = a.create(Window) catch oom();
         const gtk = c.gtk_application_window_new(app.gtk);
         const header = c.gtk_header_bar_new();
-        const box = c.gtk_box_new(1, 0);
+        const overlay = c.gtk_overlay_new();
         const status = c.gtk_box_new(0, 8);
         w.* = .{
             .gtk = gtk,
@@ -432,6 +447,7 @@ const Window = struct {
             .forward = actionButton("go-next-symbolic", "進む", "win.forward"),
             .reload = actionButton("view-refresh-symbolic", "再読み込み", "win.reload"),
             .star = actionButton("non-starred-symbolic", "ブックマークに追加", "win.bookmark"),
+            .extensions = actionButton(ext.symbol(gtk), "拡張機能", "win.extensions"),
             .popover = c.gtk_popover_new(),
             .choices = c.gtk_list_box_new(),
             .find_bar = c.gtk_search_bar_new(),
@@ -455,8 +471,10 @@ const Window = struct {
         c.gtk_menu_button_set_primary(menu, 1);
         c.gtk_widget_set_tooltip_text(menu, "メニュー");
         c.gtk_header_bar_pack_end(header, menu);
+        c.gtk_header_bar_pack_end(header, w.extensions);
         c.gtk_header_bar_pack_end(header, w.star);
         c.gtk_window_set_titlebar(gtk, header);
+        c.gtk_widget_add_css_class(gtk, "glass");
         if (private) c.gtk_widget_add_css_class(gtk, "private");
 
         c.gtk_widget_set_hexpand(w.entry, 1);
@@ -519,10 +537,15 @@ const Window = struct {
         c.gtk_box_append(status, hide);
         c.gtk_widget_set_visible(status, 0);
 
-        c.gtk_box_append(box, w.find_bar);
-        c.gtk_box_append(box, w.book);
-        c.gtk_box_append(box, status);
-        c.gtk_window_set_child(gtk, box);
+        // 検索欄と通知はページの上に浮かべ、下のページをぼかして透かす
+        c.gtk_widget_add_css_class(w.find_bar, "find");
+        c.gtk_widget_set_halign(w.find_bar, 2);
+        c.gtk_widget_set_valign(w.find_bar, 1);
+        c.gtk_widget_set_valign(status, 2);
+        c.gtk_overlay_set_child(overlay, w.book);
+        c.gtk_overlay_add_overlay(overlay, w.find_bar);
+        c.gtk_overlay_add_overlay(overlay, status);
+        c.gtk_window_set_child(gtk, overlay);
         c.connect(gtk, "close-request", &onCloseRequest, w);
         installCss(gtk);
         app.windows.append(a, w) catch oom();
@@ -534,17 +557,17 @@ const Window = struct {
     }
 
     /// 非同期処理から戻ったときに、ウィンドウがまだあるかを確かめる。
-    fn alive(data: c.Opt) ?*Window {
+    pub fn alive(data: c.Opt) ?*Window {
         for (app.windows.items) |w| if (@as(?*anyopaque, w) == data) return w;
         return null;
     }
 
-    fn view(w: *Window) ?c.Ptr {
+    pub fn view(w: *Window) ?c.Ptr {
         const i = c.gtk_notebook_get_current_page(w.book);
         return if (i < 0) null else c.gtk_notebook_get_nth_page(w.book, i);
     }
 
-    fn addTab(w: *Window, uri: c.Str, front: bool) c.Ptr {
+    pub fn addTab(w: *Window, uri: c.Str, front: bool) c.Ptr {
         const v = c.g_object_new(
             c.webkit_web_view_get_type(),
             "network-session",
@@ -552,7 +575,7 @@ const Window = struct {
             "settings",
             app.settings,
             "user-content-manager",
-            app.content,
+            ext.content(w.private),
             @as(?*anyopaque, null),
         );
         w.attach(v, front);
@@ -587,6 +610,8 @@ const Window = struct {
         c.connect(middle, "released", &onTabMiddle, v);
         c.gtk_widget_add_controller(tab, middle);
 
+        if (!w.private) ext.bind(v);
+        c.connect(v, "context-menu", &ext.onContextMenu, null);
         c.connect(v, "load-changed", &onLoadChanged, null);
         c.connect(v, "load-failed", &onLoadFailed, null);
         c.connect(v, "load-failed-with-tls-errors", &onTlsFailed, null);
@@ -603,8 +628,10 @@ const Window = struct {
         c.connect(v, "enter-fullscreen", &onEnterFullscreen, null);
         c.connect(v, "leave-fullscreen", &onLeaveFullscreen, null);
 
+        seeThrough(v, true);
         const at = c.gtk_notebook_insert_page(w.book, v, tab, c.gtk_notebook_get_current_page(w.book) + 1);
         c.gtk_notebook_set_tab_reorderable(w.book, v, 1);
+        ext.created(w, v);
         if (front) {
             c.gtk_notebook_set_current_page(w.book, at);
             _ = c.gtk_widget_grab_focus(v);
@@ -612,7 +639,7 @@ const Window = struct {
         }
     }
 
-    fn closeTab(w: *Window, v: c.Ptr) void {
+    pub fn closeTab(w: *Window, v: c.Ptr) void {
         const i = c.gtk_notebook_page_num(w.book, v);
         if (i < 0) return;
         if (!w.private) if (c.webkit_web_view_get_uri(v)) |uri| {
@@ -620,6 +647,7 @@ const Window = struct {
             if (app.closed.items.len > 30) a.free(app.closed.orderedRemove(0));
         };
         if (c.gtk_notebook_get_n_pages(w.book) == 1) return c.gtk_window_close(w.gtk);
+        ext.removed(w, v);
         c.g_object_set_data(v, "window", null);
         c.gtk_notebook_remove_page(w.book, i);
         saveSession();
@@ -691,12 +719,12 @@ const Window = struct {
         _ = c.gtk_widget_grab_focus(v);
     }
 
-    fn say(w: *Window, message: []const u8) void {
+    pub fn say(w: *Window, message: []const u8) void {
         w.sayFor(message, 8000);
     }
 
     /// ms が 0 なら、次の通知か利用者が閉じるまで出し続ける。
-    fn sayFor(w: *Window, message: []const u8, ms: c_uint) void {
+    pub fn sayFor(w: *Window, message: []const u8, ms: c_uint) void {
         const valid = c.g_utf8_make_valid(message.ptr, @intCast(message.len));
         defer c.g_free(valid);
         if (w.status_timer != 0) _ = c.g_source_remove(w.status_timer);
@@ -783,7 +811,26 @@ fn installCss(widget: c.Ptr) void {
     css_done = true;
     const p = c.gtk_css_provider_new();
     c.gtk_css_provider_load_from_string(p,
-        \\.status { padding: 4px 8px 4px 14px; border-top: 1px solid alpha(currentColor, .15); }
+        \\window.glass { background: linear-gradient(160deg, alpha(@theme_bg_color, .50), alpha(@theme_bg_color, .66)); }
+        \\.glass headerbar, .glass notebook, .glass notebook > header, .glass notebook > header > tabs, .glass notebook > stack { background: none; border: none; box-shadow: none; }
+        \\.glass headerbar { padding: 6px 8px 2px; }
+        \\.glass notebook > header { padding: 2px 8px 6px; }
+        \\.glass headerbar entry, .glass notebook tab:checked, .glass .find > revealer > box, .glass .status {
+        \\  color: @theme_text_color; border: 1px solid alpha(white, .45); border-radius: 18px;
+        \\  background: linear-gradient(to bottom, alpha(@theme_base_color, .74), alpha(@theme_base_color, .52) 45%, alpha(@theme_base_color, .64));
+        \\  box-shadow: inset 0 1px 1px alpha(white, .75), inset 0 -1px 1px alpha(white, .25), 0 1px 5px alpha(black, .20);
+        \\}
+        \\.glass headerbar entry { min-height: 34px; padding: 0 12px; }
+        \\.glass headerbar entry:focus-within { border-color: @theme_selected_bg_color; outline: 2px solid alpha(@theme_selected_bg_color, .55); outline-offset: 0; }
+        \\.glass headerbar button { border: none; border-radius: 17px; min-width: 32px; min-height: 32px; background: none; box-shadow: none; }
+        \\.glass headerbar button:hover, .glass headerbar button:checked { background-color: alpha(@theme_base_color, .45); }
+        \\.glass notebook tab { border: 1px solid transparent; border-radius: 15px; margin: 0 2px; padding: 3px 6px 3px 12px; background: none; transition: background-color 160ms; }
+        \\.glass notebook tab:hover:not(:checked) { background-color: alpha(@theme_base_color, .34); }
+        \\.glass .find > revealer > box, .glass .status { padding: 5px 8px; backdrop-filter: blur(18px) saturate(1.6); }
+        \\.glass .find { margin: 46px 10px 0; padding: 0; background: none; border: none; box-shadow: none; }
+        \\.glass .find > revealer > box { margin: 6px; }
+        \\.glass .status { margin: 10px 16px; }
+        \\.glass .status { padding-left: 16px; }
         \\.tab-close { min-width: 20px; min-height: 20px; padding: 0; }
         \\.caption { font-size: smaller; }
         \\window.private headerbar { background-image: linear-gradient(alpha(#8a4fb0, .38), alpha(#8a4fb0, .38)); }
@@ -812,8 +859,11 @@ fn onCloseRequest(_: c.Ptr, data: c.Opt) callconv(.c) c_int {
     _ = c.g_signal_handlers_disconnect_matched(w.find_entry, 1 << 4, 0, 0, null, null, w);
     _ = c.g_signal_handlers_disconnect_matched(w.entry, 1 << 4, 0, 0, null, null, w);
     for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
-        c.g_object_set_data(c.gtk_notebook_get_nth_page(w.book, @intCast(i)).?, "window", null);
+        const v = c.gtk_notebook_get_nth_page(w.book, @intCast(i)).?;
+        ext.removed(w, v);
+        c.g_object_set_data(v, "window", null);
     }
+    ext.windowClosing(w);
     c.gtk_widget_unparent(w.popover);
     c.g_object_unref(w.session);
     // 部品からの通知がすべて終わってから解放する
@@ -907,7 +957,7 @@ fn onEntryBlur(_: c.Ptr, data: c.Opt) callconv(.c) void {
 // ---------------------------------------------------------------------------
 // タブとページの出来事
 
-fn windowOf(v: c.Ptr) ?*Window {
+pub fn windowOf(v: c.Ptr) ?*Window {
     return @ptrCast(@alignCast(c.g_object_get_data(v, "window")));
 }
 
@@ -929,6 +979,7 @@ fn onSwitchPage(_: c.Ptr, v: c.Ptr, _: c_uint, data: c.Opt) callconv(.c) void {
     w.hideChoices();
     c.gtk_search_bar_set_search_mode(w.find_bar, 0);
     w.show(v);
+    ext.switched(w, v);
 }
 
 fn refresh(v: c.Ptr) void {
@@ -950,6 +1001,7 @@ fn onTitle(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
     const text: c.Str = if (title[0] != 0) title else "無題";
     c.gtk_label_set_text(c.g_object_get_data(v, "label").?, text);
     c.gtk_widget_set_tooltip_text(c.g_object_get_data(v, "tab").?, text);
+    ext.navigated(w, v, 9);
     // 題名は読み込み完了の後に届くことがある。直前の訪問の題名を直す
     if (!w.private and title[0] != 0 and c.webkit_web_view_is_loading(v) == 0) {
         const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
@@ -971,9 +1023,20 @@ fn onFavicon(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
     }
 }
 
+/// 自前の画面だけを透かす。一般のサイトは白い背景を前提に作られているので不透明にする。
+fn seeThrough(v: c.Ptr, on: bool) void {
+    const x: f32 = if (on) 0 else 1;
+    c.webkit_web_view_set_background_color(v, &.{ x, x, x, x });
+}
+
 fn onLoadChanged(v: c.Ptr, event: c_int, _: c.Opt) callconv(.c) void {
     const w = windowOf(v) orelse return;
     refresh(v);
+    if (event == 2) {
+        const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
+        seeThrough(v, std.mem.startsWith(u8, uri, "saguri:") or std.mem.startsWith(u8, uri, "kagari:"));
+    }
+    ext.navigated(w, v, event);
     if (w.private) return;
     if (event == 2) { // 表示する URL が確定した
         c.g_object_set_data(v, "committed", v);
@@ -1046,7 +1109,7 @@ fn onPolicy(v: c.Ptr, d: c.Ptr, kind: c_int, _: c.Opt) callconv(.c) c_int {
     const uri = c.webkit_uri_request_get_uri(c.webkit_navigation_action_get_request(action));
     const s = std.mem.span(uri);
     const scheme = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse 0];
-    const known = [_][]const u8{ "http", "https", "about", "blob", "data", "file", "saguri", "kagari", "javascript", "webkit" };
+    const known = [_][]const u8{ "http", "https", "about", "blob", "data", "file", "saguri", "kagari", "javascript", "webkit", ext.scheme };
     for (known) |k| {
         if (std.ascii.eqlIgnoreCase(scheme, k)) break;
     } else {
@@ -1078,10 +1141,11 @@ fn onCreate(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) c.Opt {
         "settings",
         app.settings,
         "user-content-manager",
-        app.content,
+        ext.content(w.private),
         @as(?*anyopaque, null),
     );
     w.attach(n, true);
+    seeThrough(n, false); // サイトが開いた空のページは、読み込みの通知なしに書き込まれることがある
     return n;
 }
 
@@ -1131,7 +1195,7 @@ fn onPermissionAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
 }
 
 /// 「やめる」と yes の 2 択。yes が選ばれると番号 1 が返る。
-fn ask(w: *Window, title: c.Str, detail: c.Str, yes: c.Str, done: c.AsyncReady, data: c.Opt) void {
+pub fn ask(w: *Window, title: c.Str, detail: c.Str, yes: c.Str, done: c.AsyncReady, data: c.Opt) void {
     const d = c.gtk_alert_dialog_new("%s", title);
     c.gtk_alert_dialog_set_detail(d, detail);
     const buttons = [_]?c.Str{ "やめる", yes, null };
@@ -1241,8 +1305,10 @@ fn onDownloadFinished(d: c.Ptr, _: c.Opt) callconv(.c) void {
     defer a.free(text);
     w.sayFor(text, 0);
     if (w.status_path) |p| a.free(p);
-    w.status_path = join(&.{std.mem.span(c.webkit_download_get_destination(d) orelse return)});
+    const path = join(&.{std.mem.span(c.webkit_download_get_destination(d) orelse return)});
+    w.status_path = path;
     c.gtk_widget_set_visible(w.status_open, 1);
+    if (std.mem.endsWith(u8, path, ".xpi") and !w.private) ext.install(w, path);
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,6 +1473,7 @@ const actions = [_]struct { c.Str, Handler }{
     .{ "index-site", indexSite },
     .{ "index-folder", indexFolder },
     .{ "clear-data", clearData },
+    .{ "extensions", ext.openPanel },
 };
 
 const accels = [_][3]c.Str{
@@ -1436,6 +1503,7 @@ const accels = [_][3]c.Str{
     .{ "win.print", "<Control>p", "" },
     .{ "win.inspect", "F12", "<Control><Shift>i" },
     .{ "win.index-page", "<Control><Shift>s", "" },
+    .{ "win.extensions", "<Control><Shift>a", "" },
 };
 
 fn installActions(w: *Window) void {
@@ -1462,7 +1530,7 @@ fn buildMenu() c.Ptr {
         &.{ .{ "このページを索引に追加", "win.index-page" }, .{ "このサイトを巡回…", "win.index-site" }, .{ "フォルダを索引に追加…", "win.index-folder" } },
         &.{ .{ "ブックマーク", "win.bookmarks" }, .{ "履歴", "win.history" }, .{ "閉じたタブを開く", "win.reopen-tab" } },
         &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" } },
-        &.{ .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
+        &.{ .{ "拡張機能…", "win.extensions" }, .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
     };
     const menu = c.g_menu_new();
     for (sections) |items| {
@@ -1505,9 +1573,8 @@ fn toggleBookmark(w: *Window) void {
 fn onToggleAds(act: c.Ptr, _: c.Opt, data: c.Opt) callconv(.c) void {
     app.block_ads = !app.block_ads;
     c.g_simple_action_set_state(act, c.g_variant_new_boolean(@intFromBool(app.block_ads)));
-    c.webkit_user_content_manager_remove_all_filters(app.content);
+    applyFilter();
     if (app.block_ads) {
-        if (app.filter) |f| c.webkit_user_content_manager_add_filter(app.content, f);
         const path = join(&.{ app.config_dir, "/adblock-off" });
         defer a.free(path);
         _ = c.g_unlink(path);

@@ -1,17 +1,19 @@
 :root {
   --paper: #fbfaf6; --ink: #1d2624; --soft: #5b6764; --line: #dcdad0;
   --link: #0d5c54; --seen: #6a4a72; --field: #fff; --mark: #ffdcae; --ember: #b84f12;
+  --pane: #fbfaf6d1; --glass: #ffffff8c; --rim: #ffffffb3; --shine: #ffffffd9;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --paper: #131917; --ink: #e5e8e3; --soft: #9ba8a3; --line: #2d3733;
     --link: #7fd0c3; --seen: #c4a3cf; --field: #1b2320; --mark: #6b3d14; --ember: #f0935a;
+    --pane: #131917d1; --glass: #2a35318c; --rim: #ffffff2e; --shine: #ffffff40;
   }
 }
 * { box-sizing: border-box; }
 body {
-  margin: 0; background: var(--paper); color: var(--ink);
+  margin: 0; background: var(--pane); color: var(--ink);
   font: 16px/1.75 "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic", system-ui, sans-serif;
   overflow-wrap: anywhere;
 }
@@ -23,20 +25,20 @@ code { font-family: monospace; background: var(--field); border: 1px solid var(-
 
 .find { position: relative; display: flex; gap: 8px; width: 100%; max-width: 660px; }
 .find input[type=search] {
-  flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--field);
-  border: 1px solid var(--soft); border-radius: 8px; padding: 8px 14px; appearance: none;
+  flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--glass);
+  border: 1px solid var(--soft); border-radius: 999px; padding: 8px 18px; box-shadow: inset 0 1px 1px var(--shine), 0 2px 10px #0002; appearance: none;
 }
 .find button {
   font: inherit; font-weight: 600; color: #fff; background: #17332f; border: 1px solid transparent;
-  border-radius: 8px; padding: 8px 20px; cursor: pointer; white-space: nowrap;
+  border-radius: 999px; box-shadow: inset 0 1px 1px #fff6, 0 2px 10px #0002; padding: 8px 20px; cursor: pointer; white-space: nowrap;
 }
 @media (prefers-color-scheme: dark) { .find button { background: #2c5d55; } }
 .suggest {
   position: absolute; z-index: 1; top: calc(100% + 4px); left: 0; right: 0; margin: 0; padding: 4px;
-  list-style: none; background: var(--field); border: 1px solid var(--line); border-radius: 8px;
+  list-style: none; background: var(--field); border: 1px solid var(--line); border-radius: 18px;
   box-shadow: 0 8px 24px #0003; text-align: left;
 }
-.suggest a { display: block; padding: 6px 10px; border-radius: 6px; text-decoration: none; color: var(--ink); line-height: 1.5; }
+.suggest a { display: block; padding: 6px 12px; border-radius: 13px; text-decoration: none; color: var(--ink); line-height: 1.5; }
 .suggest a:hover, .suggest a.on { background: var(--paper); }
 .suggest span { display: block; font-size: 13px; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -49,7 +51,13 @@ code { font-family: monospace; background: var(--field); border: 1px solid var(-
 .start ul { margin: 0; padding-left: 1.3em; }
 .start li { margin: 6px 0; }
 
-header { display: flex; align-items: center; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+/* 結果がこの下を流れるので、ぼかして透かす */
+header {
+  position: sticky; top: 10px; z-index: 2; margin: 10px 14px 0; display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+  background: var(--glass); border: 1px solid var(--rim); border-radius: 999px;
+  box-shadow: inset 0 1px 1px var(--shine), 0 4px 18px #0002;
+  -webkit-backdrop-filter: blur(18px) saturate(1.7); backdrop-filter: blur(18px) saturate(1.7);
+}
 .logo { flex: none; display: flex; }
 header + main { padding: 14px 20px 48px 64px; max-width: 760px; }
 .scope { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: baseline; }

@@ -18,6 +18,11 @@ const style =
     \\li span{display:block;font-size:13px;color:var(--s);line-height:1.5}time{float:right;font-size:13px;color:var(--s);margin-left:16px;font-variant-numeric:tabular-nums}
 ;
 
+const see_through =
+    \\:root{--p:#fbfaf6d1;--f:#ffffffa6}@media(prefers-color-scheme:dark){:root{--p:#131917d1;--f:#1b2320a6}}
+    \\html{background:var(--p)}body{background:none}input,button{border-radius:999px;box-shadow:inset 0 1px 1px #fff6,0 1px 5px #0002}
+;
+
 pub fn esc(a: A, out: *Out, s: []const u8) A.Error!void {
     for (s) |c| switch (c) {
         '&' => try out.appendSlice(a, "&amp;"),
@@ -29,10 +34,13 @@ pub fn esc(a: A, out: *Out, s: []const u8) A.Error!void {
     };
 }
 
-fn head(a: A, out: *Out, title: []const u8) A.Error!void {
+/// 透かしてよいのは kagari:// の画面だけ。エラーの画面はサイトの URL のまま出るので不透明にする。
+fn head(a: A, out: *Out, title: []const u8, glass: bool) A.Error!void {
     try out.appendSlice(a, "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>");
     try esc(a, out, title);
-    try out.appendSlice(a, "</title><style>" ++ style ++ "</style><body><h1>");
+    try out.appendSlice(a, "</title><style>" ++ style ++ "</style>");
+    if (glass) try out.appendSlice(a, "<style>" ++ see_through ++ "</style>");
+    try out.appendSlice(a, "<body><h1>");
     try esc(a, out, title);
     try out.appendSlice(a, "</h1>");
 }
@@ -60,7 +68,7 @@ pub const List = struct {
 pub fn list(a: A, store: *const Store, what: List, query: []const u8, offset: i64) A.Error![]u8 {
     var out: Out = .empty;
     errdefer out.deinit(a);
-    try head(a, &out, what.title);
+    try head(a, &out, what.title, true);
     try out.appendSlice(a, "<form action=\"");
     try out.appendSlice(a, what.action);
     try out.appendSlice(a, "\"><input type=\"search\" name=\"q\" aria-label=\"絞り込み\" placeholder=\"題名やアドレスで絞り込む\" value=\"");
@@ -126,7 +134,7 @@ pub fn list(a: A, store: *const Store, what: List, query: []const u8, offset: i6
 pub fn failure(a: A, uri: []const u8, reason: []const u8, offer_http: bool) A.Error![]u8 {
     var out: Out = .empty;
     errdefer out.deinit(a);
-    try head(a, &out, "ページを開けませんでした");
+    try head(a, &out, "ページを開けませんでした", false);
     try out.appendSlice(a, "<p>");
     try esc(a, &out, uri);
     try out.appendSlice(a, "</p><p>");

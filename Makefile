@@ -22,7 +22,7 @@ ODINFLAGS =
 
 B = build
 APP = io.github.kagari.Kagari
-BROWSER = browser/src/main.zig browser/src/c.zig browser/src/address.zig browser/src/engine.zig browser/src/filter.zig \
+BROWSER = browser/src/main.zig browser/src/c.zig browser/src/address.zig browser/src/engine.zig browser/src/ext.zig browser/src/ext.js browser/src/filter.zig \
 	browser/src/kernels.zig browser/src/pages.zig browser/src/store.zig browser/src/blocklist.txt
 TEXT = search/text/text.odin
 SEARCH = search/saguri/charset.odin search/saguri/crawl.odin search/saguri/fetch.odin search/saguri/html.odin \
@@ -78,9 +78,13 @@ site-deploy: site site/node_modules/.package-lock.json
 
 test: test-browser test-search test-crawl test-site
 
+# 画面が必要なので test には含めない
+test-extension: $(B)/kagari $(B)/saguri
+	python3 tests/extension_test.py $(B)/kagari
+
 test-browser: $(B)/kernels.o
 	python3 tests/check_externs.py
-	for f in address filter pages store; do \
+	for f in address ext filter pages store; do \
 		$(ZIG) test browser/src/$$f.zig $(B)/kernels.o -lc --cache-dir $(B)/zig-cache || exit 1; done
 
 test-search: $(B)/kernels.o search/saguri/ui/ui.wasm
@@ -99,6 +103,7 @@ install: all
 	install -m755 $(B)/kagari $(B)/saguri $(DESTDIR)$(PREFIX)/bin/
 	install -m644 data/$(APP).desktop $(DESTDIR)$(PREFIX)/share/applications/
 	install -m644 search/saguri/ui/icon.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP).svg
+	touch $(DESTDIR)$(PREFIX)/share/icons/hicolor # 古いアイコンのキャッシュを使わせない
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/kagari $(DESTDIR)$(PREFIX)/bin/saguri \
@@ -108,4 +113,4 @@ uninstall:
 clean:
 	rm -rf $(B) search/saguri/ui/ui.wasm site/dist
 
-.PHONY: all toolchain site site-deploy test test-browser test-search test-crawl test-site install uninstall clean
+.PHONY: all toolchain site site-deploy test test-extension test-browser test-search test-crawl test-site install uninstall clean

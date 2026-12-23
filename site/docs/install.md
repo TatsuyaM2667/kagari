@@ -46,6 +46,12 @@ gmake
 doas gmake install
 ```
 
+管理者権限を使わず自分だけに入れるなら、代わりに次を実行します。
+
+```sh
+gmake install PREFIX=$HOME/.local
+```
+
 ## Zig と Odin の版が合わないとき
 
 Arch でも `tools/toolchain.sh` を使えます。`.toolchain/` があれば、システムに入っている Zig と Odin より優先されます。

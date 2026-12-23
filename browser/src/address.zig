@@ -7,7 +7,7 @@ pub fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
-const schemes = [_][]const u8{ "http://", "https://", "file://", "saguri://", "kagari://", "about:", "data:", "view-source:" };
+const schemes = [_][]const u8{ "http://", "https://", "file://", "kagari://", "about:", "data:", "view-source:" };
 
 pub fn classify(input: []const u8) Kind {
     const s = trim(input);
@@ -50,6 +50,10 @@ fn isIpv4(s: []const u8) bool {
     }
     return n == 4;
 }
+
+pub const home = "kagari://app/";
+/// 検索先。画像もスクリプトもほとんどない軽い版を使う。
+pub const search = "https://lite.duckduckgo.com/lite/?q=";
 
 pub fn isWeb(uri: []const u8) bool {
     return std.mem.startsWith(u8, uri, "http://") or std.mem.startsWith(u8, uri, "https://");

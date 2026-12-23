@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>kagari — Linux のブラウザと独自の検索エンジン</title>
-<meta name="description" content="Arch Linux と Chimera Linux 向けのブラウザ kagari と、自分で集めたページだけを探す検索エンジン saguri のドキュメント。">
+<title>kagari — 縦バーだけの小さな Linux ブラウザ</title>
+<meta name="description" content="操作を左の縦バー 1 本にまとめた、Arch Linux と Chimera Linux 向けの小さなブラウザ kagari のドキュメント。">
 <meta name="theme-color" content="#17332f">
 <meta property="og:title" content="kagari">
-<meta property="og:description" content="Linux のブラウザと、独自の検索エンジン saguri">
+<meta property="og:description" content="縦バーだけの小さな Linux ブラウザ">
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/style.css">
 <link rel="preload" href="/site.wasm" as="fetch" crossorigin>
@@ -60,42 +60,41 @@
       </g>
     </svg>
     <div>
-      <h1>Linux のブラウザと、<br>自分だけの検索エンジン</h1>
-      <p><b>kagari</b> は Arch Linux と Chimera Linux 向けのブラウザです。組み込みの検索エンジン <b>saguri</b> は、自分で集めたページと PC 内の文書だけを探します。</p>
-      <p class="go"><a href="/install">入れ方を見る</a><a href="/search">検索を試す</a></p>
+      <h1>縦バーだけの、<br>小さな Linux ブラウザ</h1>
+      <p><b>kagari</b> は Arch Linux と Chimera Linux 向けのブラウザです。ボタンもアドレス欄もタブも、左の縦バー 1 本にまとめました。</p>
+      <p class="go"><a href="/install">入れ方を見る</a><a href="/browser">使い方を読む</a></p>
     </div>
   </section>
 
   <section class="shot">
-    <img src="/screenshot.webp" width="1600" height="1013" alt="kagari で「検索エンジン」を検索した画面。PC 内のメモと Web のページが並び、一致した部分に色が付いている。">
+    <img src="/screenshot.webp" width="1600" height="1013" alt="kagari の画面。左の縦バーに、ボタン、アドレス欄、4 つのタブが並ぶ。右は検索欄だけの新しいタブで、全体に背景が透けている。">
     <div>
-      <h2>Web と手元の文書を、同じ欄から探す</h2>
-      <p>アドレスバーに語を入れるだけです。巡回したサイトも、フォルダのメモも、一つの結果に並びます。</p>
-      <p>半角カナの「ｴﾝｼﾞﾝ」も「エンジン」で見つかります。全角と半角、カタカナとひらがな、大文字と小文字は区別しません。</p>
-      <p><a href="/search">検索のしかた</a></p>
-      <small>画面の文書は見本です。</small>
+      <h2>ページを、上端から下端まで</h2>
+      <p>上のバーがないので、縦の広さをそのままページに使えます。タブは縦に並び、増えても題名が読めます。</p>
+      <p>縦バーと新しいタブは半透明で、後ろの画面が透けます。Web サイトの表示は透けません。</p>
+      <p><a href="/browser">ブラウザの使い方</a></p>
     </div>
   </section>
 
   <section class="facts">
-    <div><h2>外部の検索に頼らない</h2><p>巡回も索引も順位付けも、自分の PC で行います。検索した語は外へ送りません。</p></div>
-    <div><h2>数ミリ秒で見つかる</h2><p>3 万文書から 1.5〜4.4 ミリ秒で探します。<a href="/internals#速さ">測り方</a></p></div>
+    <div><h2>軽い検索</h2><p>画像やスクリプトがほとんどない DuckDuckGo Lite で探します。検索した語は DuckDuckGo に送られます。</p></div>
     <div><h2>広告を止める</h2><p>EasyList などの Adblock Plus 形式の一覧を加えられます。</p></div>
+    <div><h2>拡張機能</h2><p>addons.mozilla.org の拡張機能を追加できます。<a href="/browser#Firefox-の拡張機能">使えない機能</a>もあります。</p></div>
   </section>
 
   <section class="made">
     <h2>4 つの言語で作っています</h2>
     <dl>
       <div><dt>Zig</dt><dd>ブラウザ本体。タブ、履歴、広告ブロック</dd></div>
-      <div><dt>Odin</dt><dd>検索エンジン。巡回、索引、順位付け</dd></div>
-      <div><dt>WebAssembly</dt><dd>検索結果の強調表示と、このサイト</dd></div>
-      <div><dt>アセンブラ</dt><dd>文字列検索と点数の計算</dd></div>
+      <div><dt>Odin</dt><dd>このサイトの検索と、端末用の検索エンジン saguri</dd></div>
+      <div><dt>WebAssembly</dt><dd>このサイトの文書の表示と検索</dd></div>
+      <div><dt>アセンブラ</dt><dd>文字列検索と小文字化</dd></div>
     </dl>
-    <p>このサイトの検索と文書の表示も、saguri と同じ Odin のコードを WebAssembly にして動かしています。<a href="/internals">しくみを読む</a></p>
+    <p>ページの描画には WebKitGTK 6.0 を使います。<a href="/internals">しくみを読む</a></p>
   </section>
 
   <section class="state">
-    <p>バージョン 0.1.0 です。Ubuntu 24.04 で動作を確認しました。Arch Linux と Chimera Linux の実機では、ブラウザ本体の動作をまだ確認していません。<a href="/limits">確認した範囲</a></p>
+    <p>バージョン 0.1.0 です。Chimera Linux の実機で動作を確認しました。Arch Linux の実機では、まだ確認していません。<a href="/limits">確認した範囲</a></p>
   </section>
 </main>
 

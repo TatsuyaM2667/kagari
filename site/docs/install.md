@@ -17,7 +17,7 @@ cd kagari
 必要なものを入れます。
 
 ```sh
-sudo pacman -S --needed base-devel webkitgtk-6.0 curl zig odin noto-fonts-cjk
+sudo pacman -S --needed base-devel webkitgtk-6.0 zig noto-fonts-cjk
 ```
 
 パッケージを作って入れます。
@@ -31,7 +31,7 @@ cd packaging/arch && makepkg -si
 Chimera には Odin のパッケージがなく、Zig はレシピがあるだけでバイナリ配布の対象外です。`tools/toolchain.sh` が両方の公式ビルドを取得し、SHA-256 を照合して `.toolchain/` に置きます。システムには入りません。
 
 ```sh
-doas apk add base-devel gmake pkgconf clang curl curl-devel webkitgtk4-devel fonts-noto-sans-cjk
+doas apk add base-devel gmake pkgconf clang curl webkitgtk4-devel fonts-noto-sans-cjk
 ```
 
 ```sh
@@ -75,4 +75,4 @@ sudo pacman -R kagari
 doas gmake uninstall
 ```
 
-索引や履歴は残ります。消すときは [データの場所](/browser#データの場所) を見てください。
+履歴やブックマークは残ります。消すときは [データの場所](/browser#データの場所) を見てください。

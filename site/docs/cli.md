@@ -1,6 +1,16 @@
 # saguri コマンド
 
-検索エンジンは端末からも使えます。ブラウザを開いたままでも、索引の更新はすぐに反映されます。
+**saguri** は、自分で集めたページと文書を端末から探す道具です。ブラウザの kagari からは独立しています。
+
+## 作る
+
+[kagari のソース](/install) のフォルダで作ります。Odin と libcurl が必要です。Arch では `odin` と `curl`、Chimera では `curl-devel` を入れ、Odin は `tools/toolchain.sh` で取得します。
+
+```sh
+make saguri
+```
+
+`build/saguri` ができます。`~/.local/bin` など、PATH の通った場所に置いてください。Chimera では `make` の代わりに `gmake` を使います。
 
 ## crawl: Web を巡回する
 
@@ -58,7 +68,7 @@ saguri remove https://example.com/
 saguri stats
 ```
 
-## serve: 他のブラウザで使う
+## serve: ブラウザで使う
 
 ```sh
 saguri serve --port 7878
@@ -66,7 +76,7 @@ saguri serve --port 7878
 
 `http://127.0.0.1:7878/` で検索画面が開きます。
 
-> 同じ PC の他の利用者からも見えるようになります。kagari から使うだけなら不要です。
+> 同じ PC の他の利用者からも見えるようになります。
 
 ## 索引の場所を変える
 

@@ -15,14 +15,20 @@ make test
 - 手元の HTTP サーバーを正しく巡回できること
 - 検索と更新を同時に行っても、索引が壊れないこと
 
+拡張機能は、本物のブラウザを隔離した環境で起動して確かめます。画面が必要です。
+
+```sh
+make test-extension
+```
+
 ## フォルダの構成
 
 | 場所 | 内容 |
 |---|---|
 | `browser/` | ブラウザ本体（Zig） |
 | `search/text/` | 文字の正規化と語の区切り（Odin） |
-| `search/saguri/` | 検索エンジン（Odin） |
-| `search/wasm/` | 検索画面の強調表示（Odin） |
+| `search/saguri/` | 端末用の検索エンジン saguri（Odin） |
+| `search/wasm/` | saguri の検索画面の強調表示（Odin） |
 | `asm/` | 高速化した処理（x86-64） |
 | `site/` | このサイト |
 | `packaging/arch/` | Arch の PKGBUILD |

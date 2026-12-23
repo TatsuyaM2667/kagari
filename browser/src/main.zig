@@ -2,14 +2,13 @@
 const std = @import("std");
 const c = @import("c.zig");
 const address = @import("address.zig");
-const engine = @import("engine.zig");
 const ext = @import("ext.zig");
 const filter = @import("filter.zig");
 const pages = @import("pages.zig");
 const store = @import("store.zig");
 
 const a = std.heap.c_allocator;
-const join = engine.join;
+const join = store.join;
 
 const app_id = "io.github.kagari.Kagari";
 
@@ -81,19 +80,14 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
 
     const ctx = c.webkit_web_context_get_default();
     const sec = c.webkit_web_context_get_security_manager(ctx);
-    c.webkit_web_context_register_uri_scheme(ctx, "saguri", engine.onScheme, null, null);
     c.webkit_web_context_register_uri_scheme(ctx, "kagari", onKagariScheme, null, null);
-    for ([_]c.Str{ "saguri", "kagari" }) |s| {
-        c.webkit_security_manager_register_uri_scheme_as_secure(sec, s);
-        // Web サイトがこれらの画面を枠内に表示したり、リンクで開いたりするのを防ぐ
-        c.webkit_security_manager_register_uri_scheme_as_display_isolated(sec, s);
-    }
-    c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "saguri");
+    c.webkit_security_manager_register_uri_scheme_as_secure(sec, "kagari");
+    // Web サイトがこの画面を枠内に表示したり、リンクで開いたりするのを防ぐ
+    c.webkit_security_manager_register_uri_scheme_as_display_isolated(sec, "kagari");
     c.webkit_web_context_register_uri_scheme(ctx, ext.scheme, ext.onScheme, null, null);
     c.webkit_security_manager_register_uri_scheme_as_secure(sec, ext.scheme);
     c.webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, ext.scheme);
 
-    engine.start();
     loadFilters();
     ext.start();
     c.gtk_window_set_default_icon_name(app_id);
@@ -101,11 +95,6 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
         const keys = [_]?c.Str{ x[1], if (x.len > 2 and x[2][0] != 0) x[2] else null, null };
         c.gtk_application_set_accels_for_action(gtk, x[0], &keys);
     }
-}
-
-fn onShutdown(_: c.Ptr, _: c.Opt) callconv(.c) void {
-    engine.stopJobs();
-    engine.stop();
 }
 
 fn prepareSession(session: c.Ptr) void {
@@ -155,7 +144,7 @@ fn onCommandLine(_: c.Ptr, cmd: c.Ptr, _: c.Opt) callconv(.c) c_int {
         opened = true;
     }
     if (!opened and c.gtk_notebook_get_n_pages(win.?.book) == 0) {
-        _ = win.?.addTab(engine.home, true);
+        _ = win.?.addTab(address.home, true);
         _ = c.gtk_widget_grab_focus(win.?.entry);
     }
     c.gtk_window_present(win.?.gtk);
@@ -185,7 +174,7 @@ fn searchUri(words: []const u8) [:0]u8 {
     defer a.free(z);
     const q = c.g_uri_escape_string(z, null, 0);
     defer c.g_free(q);
-    return join(&.{ engine.home, "search?q=", std.mem.span(q) });
+    return join(&.{ address.search, std.mem.span(q) });
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +266,8 @@ fn restoreSession(w: *Window) bool {
     var n: usize = 0;
     while (it.next()) |uri| : (n += 1) {
         if (n == 60) break;
-        const z = join(&.{uri});
+        // 以前の版の検索画面は、もう開けない
+        const z = join(&.{if (std.mem.startsWith(u8, uri, "saguri:")) address.home else uri});
         defer a.free(z);
         _ = w.addTab(z, true);
         any = true;
@@ -372,6 +362,7 @@ fn useFilter(f: c.Ptr) void {
 
 fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
     const uri = std.mem.span(c.webkit_uri_scheme_request_get_uri(req));
+    if (std.mem.eql(u8, uri, address.home)) return finishHtml(req, pages.home);
     const d = c.g_date_time_new_now_local();
     const offset = @divTrunc(c.g_date_time_get_utc_offset(d), 1_000_000);
     c.g_date_time_unref(d);
@@ -394,6 +385,10 @@ fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
         .{ pages.List{ .title = "履歴", .action = "/history", .empty = "履歴はありません。", .by_day = true }, &app.history };
     const html = pages.list(a, from, what, query, offset) catch oom();
     defer a.free(html);
+    finishHtml(req, html);
+}
+
+fn finishHtml(req: c.Ptr, html: []const u8) void {
     const bytes = c.g_bytes_new(html.ptr, html.len);
     defer c.g_bytes_unref(bytes);
     const stream = c.g_memory_input_stream_new_from_bytes(bytes);
@@ -434,7 +429,8 @@ pub const Window = struct {
     pub fn open(private: bool) *Window {
         const w = a.create(Window) catch oom();
         const gtk = c.gtk_application_window_new(app.gtk);
-        const header = c.gtk_header_bar_new();
+        const bar = c.gtk_box_new(1, 6);
+        const tools = c.gtk_box_new(0, 0);
         const overlay = c.gtk_overlay_new();
         const status = c.gtk_box_new(0, 8);
         w.* = .{
@@ -460,20 +456,27 @@ pub const Window = struct {
         c.gtk_window_set_default_size(gtk, 1180, 800);
         installActions(w);
 
-        // 上部: 戻る 進む 再読み込み [アドレス] 星 メニュー
-        c.gtk_header_bar_pack_start(header, w.back);
-        c.gtk_header_bar_pack_start(header, w.forward);
-        c.gtk_header_bar_pack_start(header, w.reload);
-        c.gtk_header_bar_set_title_widget(header, w.entry);
+        // 左の縦バー: 上から、ボタン、アドレス、タブ。上のバーは置かない
         const menu = c.gtk_menu_button_new();
         c.gtk_menu_button_set_icon_name(menu, "open-menu-symbolic");
         c.gtk_menu_button_set_menu_model(menu, buildMenu());
         c.gtk_menu_button_set_primary(menu, 1);
         c.gtk_widget_set_tooltip_text(menu, "メニュー");
-        c.gtk_header_bar_pack_end(header, menu);
-        c.gtk_header_bar_pack_end(header, w.extensions);
-        c.gtk_header_bar_pack_end(header, w.star);
-        c.gtk_window_set_titlebar(gtk, header);
+        for ([_]c.Ptr{ w.back, w.forward, w.reload, w.star, w.extensions, menu }) |b| {
+            c.gtk_widget_set_hexpand(b, 1);
+            c.gtk_box_append(tools, b);
+        }
+        c.gtk_box_append(tools, c.gtk_window_controls_new(1));
+        const handle = c.gtk_window_handle_new(); // 余白をつかんでウィンドウを動かせる
+        c.gtk_window_handle_set_child(handle, tools);
+        c.gtk_box_append(bar, handle);
+        c.gtk_box_append(bar, w.entry);
+        c.gtk_widget_add_css_class(bar, "bar");
+        c.gtk_widget_set_size_request(bar, 236, -1);
+        // 見えない部品を渡すと、GTK は標準のタイトルバーを付けない
+        const nothing = c.gtk_box_new(0, 0);
+        c.gtk_widget_set_visible(nothing, 0);
+        c.gtk_window_set_titlebar(gtk, nothing);
         c.gtk_widget_add_css_class(gtk, "glass");
         if (private) c.gtk_widget_add_css_class(gtk, "private");
 
@@ -516,7 +519,9 @@ pub const Window = struct {
         c.connect(w.find_bar, "notify::search-mode-enabled", &onFindToggled, w);
 
         // タブ
+        c.gtk_notebook_set_tab_pos(w.book, 0);
         c.gtk_notebook_set_scrollable(w.book, 1);
+        c.gtk_notebook_set_action_widget(w.book, bar, 0);
         c.gtk_notebook_set_show_border(w.book, 0);
         c.gtk_widget_set_vexpand(w.book, 1);
         c.gtk_notebook_set_action_widget(w.book, actionButton("tab-new-symbolic", "新しいタブ", "win.new-tab"), 1);
@@ -542,6 +547,7 @@ pub const Window = struct {
         c.gtk_widget_set_halign(w.find_bar, 2);
         c.gtk_widget_set_valign(w.find_bar, 1);
         c.gtk_widget_set_valign(status, 2);
+        c.gtk_widget_set_halign(status, 2); // 縦バーに重ねない
         c.gtk_overlay_set_child(overlay, w.book);
         c.gtk_overlay_add_overlay(overlay, w.find_bar);
         c.gtk_overlay_add_overlay(overlay, status);
@@ -590,8 +596,9 @@ pub const Window = struct {
         const tab = c.gtk_box_new(0, 6);
         c.gtk_image_set_from_icon_name(icon, "text-html-symbolic");
         c.gtk_label_set_ellipsize(label, 3);
-        c.gtk_label_set_width_chars(label, 16);
-        c.gtk_label_set_max_width_chars(label, 16);
+        c.gtk_widget_set_hexpand(label, 1);
+        c.gtk_label_set_width_chars(label, 1);
+        c.gtk_label_set_max_width_chars(label, 1); // 幅は縦バーに合わせる
         c.gtk_label_set_xalign(label, 0);
         c.gtk_button_set_has_frame(close_btn, 0);
         c.gtk_widget_add_css_class(close_btn, "tab-close");
@@ -689,8 +696,8 @@ pub const Window = struct {
         c.gtk_entry_set_icon_from_icon_name(w.entry, 0, if (secure) "channel-secure-symbolic" else if (plain) "channel-insecure-symbolic" else "system-search-symbolic");
         c.gtk_entry_set_icon_tooltip_text(w.entry, 0, if (secure) "暗号化された接続" else if (plain) "暗号化されていない接続" else null);
 
-        if (std.mem.eql(u8, uri, engine.home)) return w.setText("");
-        const search = engine.home ++ "search?q=";
+        if (std.mem.eql(u8, uri, address.home)) return w.setText("");
+        const search = address.search;
         if (std.mem.startsWith(u8, uri, search)) {
             // 検索結果では URL の代わりに検索語を出し、そのまま直せるようにする
             const rest = uri[search.len..];
@@ -767,7 +774,7 @@ pub const Window = struct {
             }
         }
         if (n == 0) return w.hideChoices();
-        c.gtk_widget_set_size_request(w.popover, c.gtk_widget_get_width(w.entry), -1);
+        c.gtk_widget_set_size_request(w.popover, 440, -1); // 縦バーの幅では題名が読めない
         c.gtk_popover_popup(w.popover);
         c.gtk_list_box_unselect_all(w.choices);
     }
@@ -812,28 +819,28 @@ fn installCss(widget: c.Ptr) void {
     const p = c.gtk_css_provider_new();
     c.gtk_css_provider_load_from_string(p,
         \\window.glass { background: linear-gradient(160deg, alpha(@theme_bg_color, .50), alpha(@theme_bg_color, .66)); }
-        \\.glass headerbar, .glass notebook, .glass notebook > header, .glass notebook > header > tabs, .glass notebook > stack { background: none; border: none; box-shadow: none; }
-        \\.glass headerbar { padding: 6px 8px 2px; }
-        \\.glass notebook > header { padding: 2px 8px 6px; }
-        \\.glass headerbar entry, .glass notebook tab:checked, .glass .find > revealer > box, .glass .status {
+        \\.glass notebook, .glass notebook > header, .glass notebook > header > tabs, .glass notebook > stack { background: none; border: none; box-shadow: none; }
+        \\.glass notebook > header { padding: 8px; }
+        \\.glass .bar { margin-bottom: 8px; }
+        \\.glass .bar entry, .glass notebook tab:checked, .glass .find > revealer > box, .glass .status {
         \\  color: @theme_text_color; border: 1px solid alpha(white, .45); border-radius: 18px;
         \\  background: linear-gradient(to bottom, alpha(@theme_base_color, .74), alpha(@theme_base_color, .52) 45%, alpha(@theme_base_color, .64));
         \\  box-shadow: inset 0 1px 1px alpha(white, .75), inset 0 -1px 1px alpha(white, .25), 0 1px 5px alpha(black, .20);
         \\}
-        \\.glass headerbar entry { min-height: 34px; padding: 0 12px; }
-        \\.glass headerbar entry:focus-within { border-color: @theme_selected_bg_color; outline: 2px solid alpha(@theme_selected_bg_color, .55); outline-offset: 0; }
-        \\.glass headerbar button { border: none; border-radius: 17px; min-width: 32px; min-height: 32px; background: none; box-shadow: none; }
-        \\.glass headerbar button:hover, .glass headerbar button:checked { background-color: alpha(@theme_base_color, .45); }
-        \\.glass notebook tab { border: 1px solid transparent; border-radius: 15px; margin: 0 2px; padding: 3px 6px 3px 12px; background: none; transition: background-color 160ms; }
+        \\.glass .bar entry { min-height: 34px; padding: 0 12px; }
+        \\.glass .bar entry:focus-within { border-color: @theme_selected_bg_color; outline: 2px solid alpha(@theme_selected_bg_color, .55); outline-offset: 0; }
+        \\.glass .bar button { border: none; border-radius: 17px; min-width: 28px; min-height: 32px; padding: 0; background: none; box-shadow: none; }
+        \\.glass .bar button:hover, .glass .bar button:checked { background-color: alpha(@theme_base_color, .45); }
+        \\.glass notebook tab { border: 1px solid transparent; border-radius: 15px; margin: 1px 0; padding: 5px 6px 5px 12px; background: none; transition: background-color 160ms; }
         \\.glass notebook tab:hover:not(:checked) { background-color: alpha(@theme_base_color, .34); }
         \\.glass .find > revealer > box, .glass .status { padding: 5px 8px; backdrop-filter: blur(18px) saturate(1.6); }
-        \\.glass .find { margin: 46px 10px 0; padding: 0; background: none; border: none; box-shadow: none; }
+        \\.glass .find { margin: 4px 10px 0; padding: 0; background: none; border: none; box-shadow: none; }
         \\.glass .find > revealer > box { margin: 6px; }
         \\.glass .status { margin: 10px 16px; }
         \\.glass .status { padding-left: 16px; }
         \\.tab-close { min-width: 20px; min-height: 20px; padding: 0; }
         \\.caption { font-size: smaller; }
-        \\window.private headerbar { background-image: linear-gradient(alpha(#8a4fb0, .38), alpha(#8a4fb0, .38)); }
+        \\window.private notebook > header { background-image: linear-gradient(alpha(#8a4fb0, .38), alpha(#8a4fb0, .38)); }
     );
     c.gtk_style_context_add_provider_for_display(c.gtk_widget_get_display(widget), p, 600);
 }
@@ -1034,7 +1041,7 @@ fn onLoadChanged(v: c.Ptr, event: c_int, _: c.Opt) callconv(.c) void {
     refresh(v);
     if (event == 2) {
         const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
-        seeThrough(v, std.mem.startsWith(u8, uri, "saguri:") or std.mem.startsWith(u8, uri, "kagari:"));
+        seeThrough(v, std.mem.startsWith(u8, uri, "kagari:"));
     }
     ext.navigated(w, v, event);
     if (w.private) return;
@@ -1109,7 +1116,7 @@ fn onPolicy(v: c.Ptr, d: c.Ptr, kind: c_int, _: c.Opt) callconv(.c) c_int {
     const uri = c.webkit_uri_request_get_uri(c.webkit_navigation_action_get_request(action));
     const s = std.mem.span(uri);
     const scheme = s[0 .. std.mem.indexOfScalar(u8, s, ':') orelse 0];
-    const known = [_][]const u8{ "http", "https", "about", "blob", "data", "file", "saguri", "kagari", "javascript", "webkit", ext.scheme };
+    const known = [_][]const u8{ "http", "https", "about", "blob", "data", "file", "kagari", "javascript", "webkit", ext.scheme };
     for (known) |k| {
         if (std.ascii.eqlIgnoreCase(scheme, k)) break;
     } else {
@@ -1342,7 +1349,7 @@ const Handler = *const fn (*Window) void;
 const actions = [_]struct { c.Str, Handler }{
     .{ "new-tab", struct {
         fn f(w: *Window) void {
-            _ = w.addTab(engine.home, true);
+            _ = w.addTab(address.home, true);
             _ = c.gtk_widget_grab_focus(w.entry);
         }
     }.f },
@@ -1407,7 +1414,7 @@ const actions = [_]struct { c.Str, Handler }{
     }.f },
     .{ "home", struct {
         fn f(w: *Window) void {
-            w.navigate(engine.home);
+            w.navigate(address.home);
         }
     }.f },
     .{ "bookmark", toggleBookmark },
@@ -1469,9 +1476,6 @@ const actions = [_]struct { c.Str, Handler }{
             if (w.view()) |v| c.webkit_web_inspector_show(c.webkit_web_view_get_inspector(v));
         }
     }.f },
-    .{ "index-page", indexPage },
-    .{ "index-site", indexSite },
-    .{ "index-folder", indexFolder },
     .{ "clear-data", clearData },
     .{ "extensions", ext.openPanel },
 };
@@ -1502,7 +1506,6 @@ const accels = [_][3]c.Str{
     .{ "win.fullscreen", "F11", "" },
     .{ "win.print", "<Control>p", "" },
     .{ "win.inspect", "F12", "<Control><Shift>i" },
-    .{ "win.index-page", "<Control><Shift>s", "" },
     .{ "win.extensions", "<Control><Shift>a", "" },
 };
 
@@ -1527,7 +1530,6 @@ fn installActions(w: *Window) void {
 fn buildMenu() c.Ptr {
     const sections = [_][]const [2]c.Str{
         &.{ .{ "新しいタブ", "win.new-tab" }, .{ "新しいウィンドウ", "win.new-window" }, .{ "新しいプライベートウィンドウ", "win.private-window" } },
-        &.{ .{ "このページを索引に追加", "win.index-page" }, .{ "このサイトを巡回…", "win.index-site" }, .{ "フォルダを索引に追加…", "win.index-folder" } },
         &.{ .{ "ブックマーク", "win.bookmarks" }, .{ "履歴", "win.history" }, .{ "閉じたタブを開く", "win.reopen-tab" } },
         &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" } },
         &.{ .{ "拡張機能…", "win.extensions" }, .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
@@ -1544,7 +1546,7 @@ fn buildMenu() c.Ptr {
 
 fn openWindow(private: bool) void {
     const w = Window.open(private);
-    _ = w.addTab(engine.home, true);
+    _ = w.addTab(address.home, true);
     c.gtk_window_present(w.gtk);
     _ = c.gtk_widget_grab_focus(w.entry);
 }
@@ -1585,7 +1587,7 @@ fn onToggleAds(act: c.Ptr, _: c.Opt, data: c.Opt) callconv(.c) void {
 }
 
 fn clearData(w: *Window) void {
-    ask(w, "閲覧データを消去しますか？", "履歴、Cookie、キャッシュ、サイトの保存データをすべて消します。多くのサイトでログインし直す必要があります。ブックマークと検索エンジンの索引は残ります。", "消去", onClearAnswer, w);
+    ask(w, "閲覧データを消去しますか？", "履歴、Cookie、キャッシュ、サイトの保存データをすべて消します。多くのサイトでログインし直す必要があります。ブックマークは残ります。", "消去", onClearAnswer, w);
 }
 
 fn onClearAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
@@ -1599,87 +1601,6 @@ fn onClearAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
 }
 
 // ---------------------------------------------------------------------------
-// 検索エンジンへの追加
-
-fn onJobDone(ctx: c.Opt, _: bool, message: []const u8) void {
-    const w = Window.alive(ctx) orelse frontWindow() orelse return;
-    w.sayFor(message, 0);
-}
-
-fn currentWebUri(w: *Window) ?c.Str {
-    const uri = c.webkit_web_view_get_uri(w.view() orelse return null) orelse return null;
-    if (address.isWeb(std.mem.span(uri))) return uri;
-    w.say("Web ページを開いてから選んでください");
-    return null;
-}
-
-const PageCopy = struct { win: *Window, uri: [:0]u8 };
-
-fn indexPage(w: *Window) void {
-    const uri = currentWebUri(w) orelse return;
-    const p = a.create(PageCopy) catch oom();
-    p.* = .{ .win = w, .uri = join(&.{std.mem.span(uri)}) };
-    // ページ側のスクリプトに書き換えられないよう、独立した実行環境で読む
-    c.webkit_web_view_evaluate_javascript(w.view().?, "document.documentElement.outerHTML", -1, "kagari", null, null, onPageHtml, p);
-}
-
-fn onPageHtml(v: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
-    const p: *PageCopy = @ptrCast(@alignCast(data.?));
-    defer {
-        a.free(p.uri);
-        a.destroy(p);
-    }
-    const value = c.webkit_web_view_evaluate_javascript_finish(v.?, r, null) orelse
-        return onJobDone(p.win, false, "ページの内容を読めませんでした");
-    defer c.g_object_unref(value);
-    const html = c.jsc_value_to_string(value);
-    defer c.g_free(html);
-    engine.run(&.{ "add", "--url", p.uri }, std.mem.span(html), p.win, onJobDone);
-}
-
-const SiteCrawl = struct { win: *Window, uri: [:0]u8 };
-
-fn indexSite(w: *Window) void {
-    const uri = std.mem.span(currentWebUri(w) orelse return);
-    const s = a.create(SiteCrawl) catch oom();
-    s.* = .{ .win = w, .uri = join(&.{uri}) };
-    const detail = join(&.{ address.host(uri), " の中でこのページからリンクをたどり、最大 200 ページを索引に加えます。相手に負担をかけないよう 1 秒に 1 ページずつ取得するので、数分かかります。その間も閲覧は続けられます。" });
-    defer a.free(detail);
-    ask(w, "このサイトを巡回しますか？", detail, "巡回する", onCrawlAnswer, s);
-}
-
-fn onCrawlAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
-    const s: *SiteCrawl = @ptrCast(@alignCast(data.?));
-    defer {
-        a.free(s.uri);
-        a.destroy(s);
-    }
-    if (c.gtk_alert_dialog_choose_finish(dialog.?, r, null) != 1) return;
-    if (Window.alive(s.win)) |w| {
-        const text = join(&.{ "巡回しています: ", address.host(s.uri) });
-        defer a.free(text);
-        w.sayFor(text, 0);
-    }
-    engine.run(&.{ "crawl", "--quiet", "--max", "200", s.uri }, null, s.win, onJobDone);
-}
-
-fn indexFolder(w: *Window) void {
-    const d = c.gtk_file_dialog_new();
-    c.gtk_file_dialog_set_title(d, "索引に加えるフォルダ");
-    c.gtk_file_dialog_select_folder(d, w.gtk, null, onFolder, w);
-    c.g_object_unref(d);
-}
-
-fn onFolder(d: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
-    const file = c.gtk_file_dialog_select_folder_finish(d.?, r, null) orelse return;
-    defer c.g_object_unref(file);
-    const path = c.g_file_get_path(file) orelse return;
-    defer c.g_free(path);
-    if (Window.alive(data)) |w| w.sayFor("フォルダの文書を読んでいます…", 0);
-    engine.run(&.{ "index", path }, null, data, onJobDone);
-}
-
-// ---------------------------------------------------------------------------
 
 export fn main(argc: c_int, argv: [*]?[*:0]u8) c_int {
     c.g_set_prgname(app_id);
@@ -1687,6 +1608,5 @@ export fn main(argc: c_int, argv: [*]?[*:0]u8) c_int {
     app.gtk = c.gtk_application_new(app_id, 1 << 3); // HANDLES_COMMAND_LINE
     c.connect(app.gtk, "startup", &onStartup, null);
     c.connect(app.gtk, "command-line", &onCommandLine, null);
-    c.connect(app.gtk, "shutdown", &onShutdown, null);
     return c.g_application_run(app.gtk, argc, argv);
 }

@@ -22,7 +22,7 @@ ODINFLAGS =
 
 B = build
 APP = io.github.kagari.Kagari
-BROWSER = browser/src/main.zig browser/src/c.zig browser/src/address.zig browser/src/engine.zig browser/src/ext.zig browser/src/ext.js browser/src/filter.zig \
+BROWSER = browser/src/main.zig browser/src/c.zig browser/src/address.zig browser/src/ext.zig browser/src/ext.js browser/src/filter.zig \
 	browser/src/kernels.zig browser/src/pages.zig browser/src/store.zig browser/src/blocklist.txt
 TEXT = search/text/text.odin
 SEARCH = search/saguri/charset.odin search/saguri/crawl.odin search/saguri/fetch.odin search/saguri/html.odin \
@@ -32,7 +32,10 @@ SEARCH = search/saguri/charset.odin search/saguri/crawl.odin search/saguri/fetch
 SITE = site/wasm/site.odin site/wasm/markdown.odin site/docs/install.md site/docs/browser.md site/docs/search.md \
 	site/docs/cli.md site/docs/internals.md site/docs/limits.md site/docs/develop.md
 
-all: $(B)/kagari $(B)/saguri
+all: $(B)/kagari
+
+# 自作の検索エンジン。ブラウザとは独立していて、作るには Odin と libcurl が必要
+saguri: $(B)/saguri
 
 toolchain:
 	tools/toolchain.sh
@@ -79,7 +82,7 @@ site-deploy: site site/node_modules/.package-lock.json
 test: test-browser test-search test-crawl test-site
 
 # 画面が必要なので test には含めない
-test-extension: $(B)/kagari $(B)/saguri
+test-extension: $(B)/kagari
 	python3 tests/extension_test.py $(B)/kagari
 
 test-browser: $(B)/kernels.o
@@ -100,17 +103,17 @@ test-crawl: $(B)/saguri
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/applications \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
-	install -m755 $(B)/kagari $(B)/saguri $(DESTDIR)$(PREFIX)/bin/
+	install -m755 $(B)/kagari $(DESTDIR)$(PREFIX)/bin/
 	install -m644 data/$(APP).desktop $(DESTDIR)$(PREFIX)/share/applications/
 	install -m644 search/saguri/ui/icon.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP).svg
 	touch $(DESTDIR)$(PREFIX)/share/icons/hicolor # 古いアイコンのキャッシュを使わせない
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/kagari $(DESTDIR)$(PREFIX)/bin/saguri \
+	rm -f $(DESTDIR)$(PREFIX)/bin/kagari \
 		$(DESTDIR)$(PREFIX)/share/applications/$(APP).desktop \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP).svg
 
 clean:
 	rm -rf $(B) search/saguri/ui/ui.wasm site/dist
 
-.PHONY: all toolchain site site-deploy test test-extension test-browser test-search test-crawl test-site install uninstall clean
+.PHONY: all saguri toolchain site site-deploy test test-extension test-browser test-search test-crawl test-site install uninstall clean

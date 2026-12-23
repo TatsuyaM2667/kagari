@@ -4,6 +4,14 @@ const kernels = @import("kernels.zig");
 
 const A = std.mem.Allocator;
 
+/// 終端の 0 を付けてつなぐ。解放は std.heap.c_allocator で行う。
+pub fn join(parts: []const []const u8) [:0]u8 {
+    const m = std.heap.c_allocator;
+    const joined = std.mem.concat(m, u8, parts) catch @panic("メモリ不足");
+    defer m.free(joined);
+    return dupeZ(m, joined) catch @panic("メモリ不足");
+}
+
 pub fn dupeZ(a: A, s: []const u8) A.Error![:0]u8 {
     const out = try a.allocSentinel(u8, s.len, 0);
     @memcpy(out, s);

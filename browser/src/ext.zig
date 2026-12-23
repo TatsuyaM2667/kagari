@@ -6,11 +6,10 @@
 const std = @import("std");
 const c = @import("c.zig");
 const main = @import("main.zig");
-const engine = @import("engine.zig");
 const address = @import("address.zig");
 
 const a = std.heap.c_allocator;
-const join = engine.join;
+const join = @import("store.zig").join;
 const Value = std.json.Value;
 const Out = std.ArrayList(u8);
 const Window = main.Window;
@@ -235,7 +234,7 @@ fn matches(pattern: []const u8, uri: []const u8) bool {
 test matches {
     const t = std.testing;
     try t.expect(matches("<all_urls>", "https://a.example/x"));
-    try t.expect(!matches("<all_urls>", "saguri://app/"));
+    try t.expect(!matches("<all_urls>", "kagari://app/"));
     try t.expect(matches("*://*.example.com/*", "https://example.com/"));
     try t.expect(matches("*://*.example.com/*", "http://a.b.example.com:8080/x?y"));
     try t.expect(!matches("*://*.example.com/*", "https://notexample.com/"));
@@ -739,7 +738,7 @@ fn handle(e: *Ext, v: c.Ptr, call: Call, q: Value) void {
     }
     if (eq(op, "tabs.create")) {
         const w = if (truth(get(arg, "window"))) main.Window.open(false) else front() orelse main.Window.open(false);
-        const uri = join(&.{if (text(get(arg, "url")).len > 0) text(get(arg, "url")) else engine.home});
+        const uri = join(&.{if (text(get(arg, "url")).len > 0) text(get(arg, "url")) else address.home});
         defer a.free(uri);
         if (!allowedTarget(uri)) return call.fail("Illegal URL");
         const tab = w.addTab(uri, truth(get(arg, "active")) or c.gtk_notebook_get_n_pages(w.book) == 0);
@@ -832,7 +831,7 @@ fn handle(e: *Ext, v: c.Ptr, call: Call, q: Value) void {
 
 /// 拡張機能に開かせてよい宛先。手元のファイルや kagari の画面は開かせない。
 fn allowedTarget(uri: []const u8) bool {
-    return address.isWeb(uri) or eq(uri, "about:blank") or eq(uri, engine.home) or std.mem.startsWith(u8, uri, scheme ++ "://");
+    return address.isWeb(uri) or eq(uri, "about:blank") or eq(uri, address.home) or std.mem.startsWith(u8, uri, scheme ++ "://");
 }
 
 fn copy(v: ?Value) ?std.json.Parsed(Value) {

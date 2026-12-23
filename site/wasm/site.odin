@@ -20,7 +20,7 @@ Doc :: struct {
 docs := [?]Doc {
 	{"install", "入れ方", #load("../docs/install.md", string)},
 	{"browser", "ブラウザの使い方", #load("../docs/browser.md", string)},
-	{"search", "検索のしかた", #load("../docs/search.md", string)},
+	{"search", "saguri で検索する", #load("../docs/search.md", string)},
 	{"cli", "saguri コマンド", #load("../docs/cli.md", string)},
 	{"internals", "しくみ", #load("../docs/internals.md", string)},
 	{"limits", "制限と困ったとき", #load("../docs/limits.md", string)},

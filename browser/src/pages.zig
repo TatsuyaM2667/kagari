@@ -23,6 +23,17 @@ const see_through =
     \\html{background:var(--p)}body{background:none}input,button{border-radius:999px;box-shadow:inset 0 1px 1px #fff6,0 1px 5px #0002}
 ;
 
+/// 新しいタブの画面。篝火と入力欄だけを置く。
+pub const home = "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><title>kagari</title><style>" ++
+    \\:root{color-scheme:light dark;--p:#fbfaf6b8;--i:#1d2624;--g:#f0935a59}@media(prefers-color-scheme:dark){:root{--p:#131917b8;--i:#e5e8e3;--g:#f0713559}}
+    \\html{height:100%;background:radial-gradient(60vmax 44vmax at 50% 108%,var(--g),#0000),var(--p)}
+    \\body{height:100%;margin:0;display:grid;place-items:center;color:var(--i)}
+    \\form{width:min(440px,80vw);margin-bottom:14vh}
+    \\input{box-sizing:border-box;width:100%;padding:13px 24px;font:17px/1.5 "Noto Sans CJK JP",system-ui,sans-serif;color:inherit;background:#ffffff40;
+    \\border:1px solid #ffffff73;border-radius:999px;box-shadow:inset 0 1px 1px #fff9,0 6px 28px #0002;outline-offset:3px}
+    \\input:focus-visible{outline:2px solid #d9703a}
+++ "</style><form action=\"https://lite.duckduckgo.com/lite/\"><input name=\"q\" type=\"search\" aria-label=\"検索\" placeholder=\"検索\" autocomplete=\"off\"></form>";
+
 pub fn esc(a: A, out: *Out, s: []const u8) A.Error!void {
     for (s) |c| switch (c) {
         '&' => try out.appendSlice(a, "&amp;"),

@@ -1,13 +1,13 @@
 //! kagari — WebKitGTK を描画に使うブラウザの本体。
 const std = @import("std");
-const c = @import("c.zig");
+const a = std.heap.c_allocator;
+
 const address = @import("address.zig");
+const c = @import("c.zig");
 const ext = @import("ext.zig");
 const filter = @import("filter.zig");
 const pages = @import("pages.zig");
 const store = @import("store.zig");
-
-const a = std.heap.c_allocator;
 const join = store.join;
 
 const app_id = "io.github.kagari.Kagari";
@@ -145,7 +145,7 @@ fn onCommandLine(_: c.Ptr, cmd: c.Ptr, _: c.Opt) callconv(.c) c_int {
     }
     if (!opened and c.gtk_notebook_get_n_pages(win.?.book) == 0) {
         _ = win.?.addTab(address.home, true);
-        _ = c.gtk_widget_grab_focus(win.?.entry);
+        win.?.askAddress();
     }
     c.gtk_window_present(win.?.gtk);
     return 0;
@@ -250,7 +250,7 @@ fn saveSession() void {
         if (w.private) continue;
         for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
             const view = c.gtk_notebook_get_nth_page(w.book, @intCast(i)) orelse continue;
-            const uri = std.mem.span(c.webkit_web_view_get_uri(view) orelse continue);
+            const uri = std.mem.span(uriOf(view) orelse continue);
             out.appendSlice(a, uri) catch oom();
             out.append(a, '\n') catch oom();
         }
@@ -261,18 +261,23 @@ fn saveSession() void {
 fn restoreSession(w: *Window) bool {
     const data = readFile(app.data_dir, "/session") orelse return false;
     defer c.g_free(data.ptr);
-    var any = false;
-    var it = std.mem.tokenizeScalar(u8, data, '\n');
-    var n: usize = 0;
-    while (it.next()) |uri| : (n += 1) {
-        if (n == 60) break;
-        // 以前の版の検索画面は、もう開けない
-        const z = join(&.{if (std.mem.startsWith(u8, uri, "saguri:")) address.home else uri});
-        defer a.free(z);
-        _ = w.addTab(z, true);
-        any = true;
+    var uris: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (uris.items) |u| a.free(u);
+        uris.deinit(a);
     }
-    return any;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |uri| {
+        if (uris.items.len == 60) break;
+        // 以前の版の検索画面は、もう開けない
+        uris.append(a, join(&.{if (std.mem.startsWith(u8, uri, "saguri:")) address.home else uri})) catch oom();
+    }
+    if (uris.items.len == 0) return false;
+    // 読み込むのは最後のタブだけ。残りは開いたときに読み込むので、起動が軽い
+    const last = uris.items.len - 1;
+    _ = w.addTab(uris.items[last], true);
+    for (uris.items[0..last], 0..) |uri, i| w.addSleeping(uri, @intCast(i));
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +411,9 @@ pub const Window = struct {
     private: bool,
     session: c.Ptr,
     book: c.Ptr, // タブ。各ページは WebKitWebView そのもの
+    panel: c.Ptr, // アドレス欄。使うときと新しいタブでだけ、ページの上に浮かべる
     entry: c.Ptr,
+    address: c.Ptr,
     back: c.Ptr,
     forward: c.Ptr,
     reload: c.Ptr,
@@ -429,8 +436,8 @@ pub const Window = struct {
     pub fn open(private: bool) *Window {
         const w = a.create(Window) catch oom();
         const gtk = c.gtk_application_window_new(app.gtk);
-        const bar = c.gtk_box_new(1, 6);
-        const tools = c.gtk_box_new(0, 0);
+        const top = c.gtk_box_new(1, 2);
+        const bottom = c.gtk_box_new(1, 2);
         const overlay = c.gtk_overlay_new();
         const status = c.gtk_box_new(0, 8);
         w.* = .{
@@ -438,7 +445,9 @@ pub const Window = struct {
             .private = private,
             .session = if (private) c.webkit_network_session_new_ephemeral() else c.g_object_ref(app.session),
             .book = c.gtk_notebook_new(),
+            .panel = c.gtk_box_new(0, 4),
             .entry = c.gtk_entry_new(),
+            .address = actionButton("system-search-symbolic", "検索かアドレス", "win.address"),
             .back = actionButton("go-previous-symbolic", "戻る", "win.back"),
             .forward = actionButton("go-next-symbolic", "進む", "win.forward"),
             .reload = actionButton("view-refresh-symbolic", "再読み込み", "win.reload"),
@@ -456,23 +465,19 @@ pub const Window = struct {
         c.gtk_window_set_default_size(gtk, 1180, 800);
         installActions(w);
 
-        // 左の縦バー: 上から、ボタン、アドレス、タブ。上のバーは置かない
+        // 左の縦バーはアイコンだけ。上から、操作、タブ、新しいタブとメニュー
         const menu = c.gtk_menu_button_new();
         c.gtk_menu_button_set_icon_name(menu, "open-menu-symbolic");
         c.gtk_menu_button_set_menu_model(menu, buildMenu());
         c.gtk_menu_button_set_primary(menu, 1);
+        c.gtk_menu_button_set_direction(menu, 3);
         c.gtk_widget_set_tooltip_text(menu, "メニュー");
-        for ([_]c.Ptr{ w.back, w.forward, w.reload, w.star, w.extensions, menu }) |b| {
-            c.gtk_widget_set_hexpand(b, 1);
-            c.gtk_box_append(tools, b);
-        }
-        c.gtk_box_append(tools, c.gtk_window_controls_new(1));
+        for ([_]c.Ptr{ w.address, w.back, w.forward, w.reload }) |b| c.gtk_box_append(top, b);
+        for ([_]c.Ptr{ actionButton("tab-new-symbolic", "新しいタブ", "win.new-tab"), w.extensions, menu }) |b| c.gtk_box_append(bottom, b);
         const handle = c.gtk_window_handle_new(); // 余白をつかんでウィンドウを動かせる
-        c.gtk_window_handle_set_child(handle, tools);
-        c.gtk_box_append(bar, handle);
-        c.gtk_box_append(bar, w.entry);
-        c.gtk_widget_add_css_class(bar, "bar");
-        c.gtk_widget_set_size_request(bar, 236, -1);
+        c.gtk_window_handle_set_child(handle, top);
+        c.gtk_widget_add_css_class(top, "bar");
+        c.gtk_widget_add_css_class(bottom, "bar");
         // 見えない部品を渡すと、GTK は標準のタイトルバーを付けない
         const nothing = c.gtk_box_new(0, 0);
         c.gtk_widget_set_visible(nothing, 0);
@@ -480,7 +485,14 @@ pub const Window = struct {
         c.gtk_widget_add_css_class(gtk, "glass");
         if (private) c.gtk_widget_add_css_class(gtk, "private");
 
+        c.gtk_widget_add_css_class(w.panel, "address");
+        c.gtk_widget_set_halign(w.panel, 3);
+        c.gtk_widget_set_focus_on_click(w.star, 0);
+        c.gtk_box_append(w.panel, w.entry);
+        c.gtk_box_append(w.panel, w.star);
         c.gtk_widget_set_hexpand(w.entry, 1);
+        c.gtk_editable_set_width_chars(w.entry, 12); // 狭いウィンドウではここまで縮む
+        c.gtk_editable_set_max_width_chars(w.entry, 56);
         c.gtk_entry_set_input_purpose(w.entry, 5); // URL
         c.gtk_entry_set_placeholder_text(w.entry, if (private) "検索語かアドレス（プライベート）" else "検索語かアドレス");
         c.gtk_entry_set_icon_activatable(w.entry, 0, 0);
@@ -521,10 +533,10 @@ pub const Window = struct {
         // タブ
         c.gtk_notebook_set_tab_pos(w.book, 0);
         c.gtk_notebook_set_scrollable(w.book, 1);
-        c.gtk_notebook_set_action_widget(w.book, bar, 0);
+        c.gtk_notebook_set_action_widget(w.book, handle, 0);
         c.gtk_notebook_set_show_border(w.book, 0);
         c.gtk_widget_set_vexpand(w.book, 1);
-        c.gtk_notebook_set_action_widget(w.book, actionButton("tab-new-symbolic", "新しいタブ", "win.new-tab"), 1);
+        c.gtk_notebook_set_action_widget(w.book, bottom, 1);
         c.connect(w.book, "switch-page", &onSwitchPage, w);
 
         // 下部の通知
@@ -549,6 +561,7 @@ pub const Window = struct {
         c.gtk_widget_set_valign(status, 2);
         c.gtk_widget_set_halign(status, 2); // 縦バーに重ねない
         c.gtk_overlay_set_child(overlay, w.book);
+        c.gtk_overlay_add_overlay(overlay, w.panel);
         c.gtk_overlay_add_overlay(overlay, w.find_bar);
         c.gtk_overlay_add_overlay(overlay, status);
         c.gtk_window_set_child(gtk, overlay);
@@ -574,7 +587,28 @@ pub const Window = struct {
     }
 
     pub fn addTab(w: *Window, uri: c.Str, front: bool) c.Ptr {
-        const v = c.g_object_new(
+        const v = w.newView();
+        w.attach(v, front, null);
+        c.webkit_web_view_load_uri(v, uri);
+        return v;
+    }
+
+    /// 開かれるまで読み込まないタブ。題名とアイコンは前回の記録から出す。
+    fn addSleeping(w: *Window, uri: c.Str, at: c_int) void {
+        const v = w.newView();
+        c.g_object_set_data_full(v, "sleeping", c.g_strdup(uri), c.g_free);
+        w.attach(v, false, at);
+        const url = std.mem.span(uri);
+        const known = if (app.history.by_url.get(url)) |i| app.history.list.items[i].title else "";
+        const title = join(&.{if (known.len > 0) known else url});
+        defer a.free(title);
+        nameTab(v, title);
+        const db = c.webkit_website_data_manager_get_favicon_database(c.webkit_network_session_get_website_data_manager(w.session)) orelse return;
+        c.webkit_favicon_database_get_favicon(db, uri, null, &onStoredIcon, c.g_object_ref(v));
+    }
+
+    fn newView(w: *Window) c.Ptr {
+        return c.g_object_new(
             c.webkit_web_view_get_type(),
             "network-session",
             w.session,
@@ -584,33 +618,27 @@ pub const Window = struct {
             ext.content(w.private),
             @as(?*anyopaque, null),
         );
-        w.attach(v, front);
-        c.webkit_web_view_load_uri(v, uri);
-        return v;
     }
 
-    fn attach(w: *Window, v: c.Ptr, front: bool) void {
+    /// at が null なら、表示中のタブの次に入れる。
+    fn attach(w: *Window, v: c.Ptr, front: bool, at: ?c_int) void {
         const icon = c.gtk_image_new();
-        const label = c.gtk_label_new("新しいタブ");
         const close_btn = c.gtk_button_new_from_icon_name("window-close-symbolic");
-        const tab = c.gtk_box_new(0, 6);
+        const tab = c.gtk_overlay_new();
         c.gtk_image_set_from_icon_name(icon, "text-html-symbolic");
-        c.gtk_label_set_ellipsize(label, 3);
-        c.gtk_widget_set_hexpand(label, 1);
-        c.gtk_label_set_width_chars(label, 1);
-        c.gtk_label_set_max_width_chars(label, 1); // 幅は縦バーに合わせる
-        c.gtk_label_set_xalign(label, 0);
+        c.gtk_widget_set_size_request(icon, 34, 34);
         c.gtk_button_set_has_frame(close_btn, 0);
         c.gtk_widget_add_css_class(close_btn, "tab-close");
         c.gtk_widget_set_focus_on_click(close_btn, 0);
         c.gtk_widget_set_tooltip_text(close_btn, "タブを閉じる");
-        c.gtk_box_append(tab, icon);
-        c.gtk_box_append(tab, label);
-        c.gtk_box_append(tab, close_btn);
+        c.gtk_widget_set_halign(close_btn, 2);
+        c.gtk_widget_set_valign(close_btn, 1);
+        c.gtk_overlay_set_child(tab, icon);
+        c.gtk_overlay_add_overlay(tab, close_btn);
         c.g_object_set_data(v, "window", w);
-        c.g_object_set_data(v, "label", label);
         c.g_object_set_data(v, "icon", icon);
         c.g_object_set_data(v, "tab", tab);
+        nameTab(v, "新しいタブ");
         c.connect(close_btn, "clicked", &onTabClose, v);
         const middle = c.gtk_gesture_click_new();
         c.gtk_gesture_single_set_button(middle, 2);
@@ -636,11 +664,11 @@ pub const Window = struct {
         c.connect(v, "leave-fullscreen", &onLeaveFullscreen, null);
 
         seeThrough(v, true);
-        const at = c.gtk_notebook_insert_page(w.book, v, tab, c.gtk_notebook_get_current_page(w.book) + 1);
+        const i = c.gtk_notebook_insert_page(w.book, v, tab, at orelse c.gtk_notebook_get_current_page(w.book) + 1);
         c.gtk_notebook_set_tab_reorderable(w.book, v, 1);
         ext.created(w, v);
         if (front) {
-            c.gtk_notebook_set_current_page(w.book, at);
+            c.gtk_notebook_set_current_page(w.book, i);
             _ = c.gtk_widget_grab_focus(v);
             w.show(v);
         }
@@ -649,7 +677,7 @@ pub const Window = struct {
     pub fn closeTab(w: *Window, v: c.Ptr) void {
         const i = c.gtk_notebook_page_num(w.book, v);
         if (i < 0) return;
-        if (!w.private) if (c.webkit_web_view_get_uri(v)) |uri| {
+        if (!w.private) if (uriOf(v)) |uri| {
             app.closed.append(a, join(&.{std.mem.span(uri)})) catch oom();
             if (app.closed.items.len > 30) a.free(app.closed.orderedRemove(0));
         };
@@ -667,10 +695,34 @@ pub const Window = struct {
         w.editing = false;
     }
 
-    /// 表示中のタブに合わせて、上部の部品をすべて更新する。
+    /// アドレス欄を出して、すぐ打てるようにする。
+    fn askAddress(w: *Window) void {
+        c.gtk_widget_set_visible(w.panel, 1);
+        _ = c.gtk_widget_grab_focus(w.entry);
+        if (!w.editing) c.gtk_editable_select_region(w.entry, 0, -1);
+    }
+
+    /// 使い終わったアドレス欄を隠す。新しいタブでは中央に出したままにする。
+    fn settle(w: *Window) void {
+        const uri: []const u8 = if (w.view()) |v| std.mem.span(uriOf(v) orelse "") else "";
+        const home = std.mem.eql(u8, uri, address.home);
+        const typing = if (c.gtk_window_get_focus(w.gtk)) |f| c.gtk_widget_is_ancestor(f, w.panel) != 0 else false;
+        c.gtk_widget_set_valign(w.panel, if (home) 3 else 1);
+        c.gtk_widget_set_visible(w.panel, @intFromBool(home or typing));
+        c.gtk_widget_set_visible(w.star, @intFromBool(!home));
+    }
+
+    /// 表示中のタブに合わせて、縦バーとアドレス欄を更新する。
     fn show(w: *Window, v: c.Ptr) void {
         const uri: []const u8 = if (c.webkit_web_view_get_uri(v)) |u| std.mem.span(u) else "";
         if (!w.editing) w.showAddress(uri);
+        w.settle();
+        // アドレスはふだん見えないので、縦バーのボタンで知らせる
+        const plain = std.mem.startsWith(u8, uri, "http://");
+        c.gtk_button_set_icon_name(w.address, if (plain) "channel-insecure-symbolic" else "system-search-symbolic");
+        const tip = join(&.{ if (plain) "暗号化されていない接続: " else "", if (uri.len == 0 or std.mem.eql(u8, uri, address.home)) "検索かアドレス" else uri });
+        defer a.free(tip);
+        c.gtk_widget_set_tooltip_text(w.address, tip);
         c.gtk_widget_set_sensitive(w.back, c.webkit_web_view_can_go_back(v));
         c.gtk_widget_set_sensitive(w.forward, c.webkit_web_view_can_go_forward(v));
 
@@ -774,7 +826,7 @@ pub const Window = struct {
             }
         }
         if (n == 0) return w.hideChoices();
-        c.gtk_widget_set_size_request(w.popover, 440, -1); // 縦バーの幅では題名が読めない
+        c.gtk_widget_set_size_request(w.popover, c.gtk_widget_get_width(w.entry), -1);
         c.gtk_popover_popup(w.popover);
         c.gtk_list_box_unselect_all(w.choices);
     }
@@ -818,29 +870,33 @@ fn installCss(widget: c.Ptr) void {
     css_done = true;
     const p = c.gtk_css_provider_new();
     c.gtk_css_provider_load_from_string(p,
-        \\window.glass { background: linear-gradient(160deg, alpha(@theme_bg_color, .50), alpha(@theme_bg_color, .66)); }
+        \\window.glass { background: alpha(@theme_bg_color, .16); }
         \\.glass notebook, .glass notebook > header, .glass notebook > header > tabs, .glass notebook > stack { background: none; border: none; box-shadow: none; }
-        \\.glass notebook > header { padding: 8px; }
-        \\.glass .bar { margin-bottom: 8px; }
-        \\.glass .bar entry, .glass notebook tab:checked, .glass .find > revealer > box, .glass .status {
-        \\  color: @theme_text_color; border: 1px solid alpha(white, .45); border-radius: 18px;
-        \\  background: linear-gradient(to bottom, alpha(@theme_base_color, .74), alpha(@theme_base_color, .52) 45%, alpha(@theme_base_color, .64));
-        \\  box-shadow: inset 0 1px 1px alpha(white, .75), inset 0 -1px 1px alpha(white, .25), 0 1px 5px alpha(black, .20);
+        \\.glass notebook > header { padding: 6px; background: alpha(@theme_bg_color, .24); }
+        \\.glass .address entry, .glass notebook tab:checked, .glass .find > revealer > box, .glass .status {
+        \\  color: @theme_text_color; border: 1px solid alpha(white, .40); border-radius: 18px;
+        \\  background: alpha(@theme_base_color, .58);
+        \\  box-shadow: inset 0 1px 1px alpha(white, .60), 0 1px 5px alpha(black, .20);
         \\}
-        \\.glass .bar entry { min-height: 34px; padding: 0 12px; }
-        \\.glass .bar entry:focus-within { border-color: @theme_selected_bg_color; outline: 2px solid alpha(@theme_selected_bg_color, .55); outline-offset: 0; }
-        \\.glass .bar button { border: none; border-radius: 17px; min-width: 28px; min-height: 32px; padding: 0; background: none; box-shadow: none; }
-        \\.glass .bar button:hover, .glass .bar button:checked { background-color: alpha(@theme_base_color, .45); }
-        \\.glass notebook tab { border: 1px solid transparent; border-radius: 15px; margin: 1px 0; padding: 5px 6px 5px 12px; background: none; transition: background-color 160ms; }
-        \\.glass notebook tab:hover:not(:checked) { background-color: alpha(@theme_base_color, .34); }
-        \\.glass .find > revealer > box, .glass .status { padding: 5px 8px; backdrop-filter: blur(18px) saturate(1.6); }
+        \\.glass .address entry, .glass .find > revealer > box, .glass .status { backdrop-filter: blur(16px) saturate(1.6); }
+        \\.glass .address { margin: 10px 16px 10px 64px; }
+        \\.glass .address entry { min-height: 42px; padding: 0 16px; border-radius: 22px; }
+        \\.glass .address entry:focus-within { border-color: @theme_selected_bg_color; outline: 2px solid alpha(@theme_selected_bg_color, .55); outline-offset: 0; }
+        \\.glass .bar button, .glass .address button { border: none; border-radius: 12px; min-width: 34px; min-height: 34px; padding: 0; background: none; box-shadow: none; }
+        \\.glass .address button { background: alpha(@theme_base_color, .58); border-radius: 22px; min-width: 42px; }
+        \\.glass .bar button:hover, .glass .bar button:checked { background: alpha(@theme_base_color, .40); }
+        \\.glass .bar image { -gtk-icon-shadow: 0 0 1px @theme_base_color, 0 0 2px @theme_base_color, 0 0 4px @theme_base_color, 0 0 7px @theme_base_color; }
+        \\.glass notebook tab { border: 1px solid transparent; border-radius: 12px; min-width: 0; min-height: 0; margin: 1px 0; padding: 0; background: none; }
+        \\.glass notebook tab:checked { background: alpha(@theme_base_color, .46); border-radius: 12px; }
+        \\.glass notebook tab:hover:not(:checked) { background: alpha(@theme_base_color, .30); }
+        \\.tab-close { opacity: 0; min-width: 15px; min-height: 15px; padding: 0; border-radius: 8px; background: @theme_base_color; -gtk-icon-size: 10px; }
+        \\tab:checked:hover .tab-close, .tab-close:focus { opacity: 1; }
+        \\.glass .find > revealer > box, .glass .status { padding: 5px 8px; }
         \\.glass .find { margin: 4px 10px 0; padding: 0; background: none; border: none; box-shadow: none; }
         \\.glass .find > revealer > box { margin: 6px; }
-        \\.glass .status { margin: 10px 16px; }
-        \\.glass .status { padding-left: 16px; }
-        \\.tab-close { min-width: 20px; min-height: 20px; padding: 0; }
+        \\.glass .status { margin: 10px 16px; padding-left: 16px; }
         \\.caption { font-size: smaller; }
-        \\window.private notebook > header { background-image: linear-gradient(alpha(#8a4fb0, .38), alpha(#8a4fb0, .38)); }
+        \\window.private notebook > header { background: alpha(#8a4fb0, .38); }
     );
     c.gtk_style_context_add_provider_for_display(c.gtk_widget_get_display(widget), p, 600);
 }
@@ -958,7 +1014,14 @@ fn selectAll(data: c.Opt) callconv(.c) c_int {
 
 fn onEntryBlur(_: c.Ptr, data: c.Opt) callconv(.c) void {
     const w = Window.from(data);
-    if (!w.closing) w.hideChoices();
+    if (w.closing) return;
+    w.hideChoices();
+    _ = c.g_timeout_add(20, settleLater, w); // 次の入力先が決まってから
+}
+
+fn settleLater(data: c.Opt) callconv(.c) c_int {
+    if (Window.alive(data)) |w| w.settle();
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -968,8 +1031,39 @@ pub fn windowOf(v: c.Ptr) ?*Window {
     return @ptrCast(@alignCast(c.g_object_get_data(v, "window")));
 }
 
+/// 読み込み前のタブでは、これから開くアドレスを返す。
+pub fn uriOf(v: c.Ptr) ?c.Str {
+    if (c.g_object_get_data(v, "sleeping")) |s| return @ptrCast(s);
+    return c.webkit_web_view_get_uri(v);
+}
+
+fn wake(v: c.Ptr) void {
+    const s: c.Str = @ptrCast(c.g_object_get_data(v, "sleeping") orelse return);
+    const uri = join(&.{std.mem.span(s)});
+    defer a.free(uri);
+    c.g_object_set_data(v, "sleeping", null);
+    c.webkit_web_view_load_uri(v, uri);
+}
+
+/// タブはアイコンだけなので、題名は吹き出しと読み上げで伝える。
+fn nameTab(v: c.Ptr, title: c.Str) void {
+    c.gtk_widget_set_tooltip_text(c.g_object_get_data(v, "tab").?, title);
+    c.gtk_accessible_update_property(c.g_object_get_data(v, "icon").?, 4, title, @as(c_int, -1)); // 4 は読み上げる名前
+}
+
+fn onStoredIcon(db: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const v = data.?;
+    defer c.g_object_unref(v);
+    const f = c.webkit_favicon_database_get_favicon_finish(db.?, r, null) orelse return;
+    defer c.g_object_unref(f);
+    if (windowOf(v) != null and c.g_object_get_data(v, "sleeping") != null) c.gtk_image_set_from_paintable(c.g_object_get_data(v, "icon").?, f);
+}
+
 fn onTabClose(_: c.Ptr, data: c.Opt) callconv(.c) void {
-    if (windowOf(data.?)) |w| w.closeTab(data.?);
+    const w = windowOf(data.?) orelse return;
+    // 閉じる印は表示中のタブにしか見えない。ほかのタブでは、押した人は切り替えたいだけ
+    if (w.view() != data) return c.gtk_notebook_set_current_page(w.book, c.gtk_notebook_page_num(w.book, data.?));
+    w.closeTab(data.?);
 }
 
 fn onTabMiddle(_: c.Ptr, _: c_int, _: f64, _: f64, data: c.Opt) callconv(.c) void {
@@ -985,6 +1079,7 @@ fn onSwitchPage(_: c.Ptr, v: c.Ptr, _: c_uint, data: c.Opt) callconv(.c) void {
     w.editing = false;
     w.hideChoices();
     c.gtk_search_bar_set_search_mode(w.find_bar, 0);
+    wake(v);
     w.show(v);
     ext.switched(w, v);
 }
@@ -1006,8 +1101,7 @@ fn onTitle(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
     const w = windowOf(v) orelse return;
     const title = c.webkit_web_view_get_title(v) orelse "";
     const text: c.Str = if (title[0] != 0) title else "無題";
-    c.gtk_label_set_text(c.g_object_get_data(v, "label").?, text);
-    c.gtk_widget_set_tooltip_text(c.g_object_get_data(v, "tab").?, text);
+    nameTab(v, text);
     ext.navigated(w, v, 9);
     // 題名は読み込み完了の後に届くことがある。直前の訪問の題名を直す
     if (!w.private and title[0] != 0 and c.webkit_web_view_is_loading(v) == 0) {
@@ -1038,6 +1132,7 @@ fn seeThrough(v: c.Ptr, on: bool) void {
 
 fn onLoadChanged(v: c.Ptr, event: c_int, _: c.Opt) callconv(.c) void {
     const w = windowOf(v) orelse return;
+    c.g_object_set_data(v, "sleeping", null); // 拡張機能が先に別のページを開いた場合
     refresh(v);
     if (event == 2) {
         const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
@@ -1151,7 +1246,7 @@ fn onCreate(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) c.Opt {
         ext.content(w.private),
         @as(?*anyopaque, null),
     );
-    w.attach(n, true);
+    w.attach(n, true, null);
     seeThrough(n, false); // サイトが開いた空のページは、読み込みの通知なしに書き込まれることがある
     return n;
 }
@@ -1350,7 +1445,7 @@ const actions = [_]struct { c.Str, Handler }{
     .{ "new-tab", struct {
         fn f(w: *Window) void {
             _ = w.addTab(address.home, true);
-            _ = c.gtk_widget_grab_focus(w.entry);
+            w.askAddress();
         }
     }.f },
     .{ "new-window", struct {
@@ -1387,8 +1482,7 @@ const actions = [_]struct { c.Str, Handler }{
     }.f },
     .{ "address", struct {
         fn f(w: *Window) void {
-            _ = c.gtk_widget_grab_focus(w.entry);
-            c.gtk_editable_select_region(w.entry, 0, -1);
+            w.askAddress();
         }
     }.f },
     .{ "back", struct {
@@ -1533,6 +1627,7 @@ fn buildMenu() c.Ptr {
         &.{ .{ "ブックマーク", "win.bookmarks" }, .{ "履歴", "win.history" }, .{ "閉じたタブを開く", "win.reopen-tab" } },
         &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" } },
         &.{ .{ "拡張機能…", "win.extensions" }, .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
+        &.{ .{ "最小化", "window.minimize" }, .{ "最大化", "window.toggle-maximized" }, .{ "ウィンドウを閉じる", "window.close" } },
     };
     const menu = c.g_menu_new();
     for (sections) |items| {
@@ -1548,7 +1643,7 @@ fn openWindow(private: bool) void {
     const w = Window.open(private);
     _ = w.addTab(address.home, true);
     c.gtk_window_present(w.gtk);
-    _ = c.gtk_widget_grab_focus(w.entry);
+    w.askAddress();
 }
 
 fn zoom(w: *Window, by: f64) void {

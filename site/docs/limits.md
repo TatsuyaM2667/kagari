@@ -18,7 +18,7 @@
 ## できないこと
 
 - 拡張機能は、通信の遮断と書き換えができません。詳しくは [Firefox の拡張機能](/browser#Firefox-の拡張機能) を見てください。
-- 検索先を画面から変えることはできません。変えるには、`browser/src/address.zig` の `search` と `browser/src/pages.zig` の `home` を書き換えてビルドします。
+- 検索先を画面から変えることはできません。変えるには、`browser/src/address.zig` の `search` を書き換えてビルドします。
 
 ## saguri の制限
 

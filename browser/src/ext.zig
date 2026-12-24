@@ -4,16 +4,16 @@
 //! 拡張機能ごとに分離された実行環境と、推測できない名前の通信口を割り当てるので、サイトからは使えない。
 //! プライベートウィンドウでは動かさない。
 const std = @import("std");
-const c = @import("c.zig");
-const main = @import("main.zig");
-const address = @import("address.zig");
-
 const a = std.heap.c_allocator;
-const join = @import("store.zig").join;
 const Value = std.json.Value;
-const Out = std.ArrayList(u8);
+
+const address = @import("address.zig");
+const c = @import("c.zig");
+const join = @import("store.zig").join;
+const main = @import("main.zig");
 const Window = main.Window;
 
+const Out = std.ArrayList(u8);
 pub const scheme = "moz-extension";
 const shim_source = @embedFile("ext.js");
 
@@ -1050,7 +1050,7 @@ fn windowId(w: *Window) i64 {
 }
 
 fn addTab(o: *Out, e: *Ext, w: *Window, v: c.Ptr) void {
-    const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "about:blank");
+    const uri = std.mem.span(main.uriOf(v) orelse "about:blank");
     const active = w.view() == v;
     const flag = [_][]const u8{ "false", "true" };
     add(o, "{\"id\":");
@@ -1269,12 +1269,15 @@ fn addTag(o: *Out, kind: []const u8, path: []const u8) void {
 fn mime(path: []const u8) c.Str {
     const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return "application/octet-stream";
     const map = [_]struct { []const u8, c.Str }{
-        .{ "html", "text/html; charset=utf-8" }, .{ "htm", "text/html; charset=utf-8" }, .{ "js", "text/javascript; charset=utf-8" },
-        .{ "mjs", "text/javascript; charset=utf-8" }, .{ "css", "text/css; charset=utf-8" }, .{ "json", "application/json" },
-        .{ "map", "application/json" }, .{ "svg", "image/svg+xml" }, .{ "png", "image/png" }, .{ "jpg", "image/jpeg" }, .{ "jpeg", "image/jpeg" },
-        .{ "gif", "image/gif" }, .{ "webp", "image/webp" }, .{ "ico", "image/x-icon" }, .{ "woff", "font/woff" }, .{ "woff2", "font/woff2" },
-        .{ "ttf", "font/ttf" }, .{ "otf", "font/otf" }, .{ "wasm", "application/wasm" }, .{ "txt", "text/plain; charset=utf-8" },
-        .{ "mp3", "audio/mpeg" }, .{ "ogg", "audio/ogg" }, .{ "wav", "audio/wav" }, .{ "mp4", "video/mp4" }, .{ "webm", "video/webm" },
+        .{ "html", "text/html; charset=utf-8" },      .{ "htm", "text/html; charset=utf-8" },  .{ "js", "text/javascript; charset=utf-8" },
+        .{ "mjs", "text/javascript; charset=utf-8" }, .{ "css", "text/css; charset=utf-8" },   .{ "json", "application/json" },
+        .{ "map", "application/json" },               .{ "svg", "image/svg+xml" },             .{ "png", "image/png" },
+        .{ "jpg", "image/jpeg" },                     .{ "jpeg", "image/jpeg" },               .{ "gif", "image/gif" },
+        .{ "webp", "image/webp" },                    .{ "ico", "image/x-icon" },              .{ "woff", "font/woff" },
+        .{ "woff2", "font/woff2" },                   .{ "ttf", "font/ttf" },                  .{ "otf", "font/otf" },
+        .{ "wasm", "application/wasm" },              .{ "txt", "text/plain; charset=utf-8" }, .{ "mp3", "audio/mpeg" },
+        .{ "ogg", "audio/ogg" },                      .{ "wav", "audio/wav" },                 .{ "mp4", "video/mp4" },
+        .{ "webm", "video/webm" },
     };
     for (map) |m| if (std.ascii.eqlIgnoreCase(path[dot + 1 ..], m[0])) return m[1];
     return "application/octet-stream";
@@ -1532,6 +1535,7 @@ fn openPopover(w: *Window) *Panel {
     const p = a.create(Panel) catch oom();
     p.* = .{ .win = w, .popover = c.gtk_popover_new() };
     c.gtk_widget_set_parent(p.popover, w.extensions);
+    c.gtk_popover_set_position(p.popover, 1);
     c.connect(p.popover, "closed", &onClosed, p);
     panel = p;
     return p;

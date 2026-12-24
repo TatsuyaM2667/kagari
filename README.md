@@ -1,6 +1,6 @@
 # kagari
 
-**kagari** は Arch Linux と Chimera Linux 向けの、小さなブラウザです。操作はすべて左の縦バーにまとめ、上のバーはありません。
+**kagari** は Arch Linux と Chimera Linux 向けの、小さなブラウザです。左にアイコンだけの細い縦バーがあり、アドレス欄は使うときだけ浮かびます。
 検索には軽い DuckDuckGo Lite を使います。
 
 | 部分 | 言語 | 場所 |
@@ -42,14 +42,14 @@ Arch でも、`zig` や `odin` の版が合わないときは同じ方法が使�
 
 ## 使い方
 
-アドレス欄に語を入れると検索し、`example.com` のような入力はアドレスとして開きます。
+Ctrl+L か検索のアイコンでアドレス欄を出します。語を入れると検索し、`example.com` のような入力はアドレスとして開きます。
 アドレスに見える語を検索したいときは、先頭に `?` を付けます。検索した語は DuckDuckGo に送られます。
 
-検索先を変えるには、`browser/src/address.zig` の `search` と `browser/src/pages.zig` の `home` を書き換えてビルドします。
+検索先を変えるには、`browser/src/address.zig` の `search` を書き換えてビルドします。
 
 ### おもなキー
 
-Ctrl+T 新しいタブ、Ctrl+W 閉じる、Ctrl+Shift+T 開き直す、Ctrl+L アドレスバー、Ctrl+F ページ内検索、
+Ctrl+T 新しいタブ、Ctrl+W 閉じる、Ctrl+Shift+T 開き直す、Ctrl+L アドレス欄、Ctrl+F ページ内検索、
 Ctrl+D ブックマーク、Ctrl+H 履歴、Ctrl+Shift+N プライベートウィンドウ、F12 開発者ツール
 
 ## Firefox の拡張機能

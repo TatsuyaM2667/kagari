@@ -1,8 +1,8 @@
 //! 履歴とブックマーク。どちらも 1 行 1 件の TSV ファイルで持つ。
 const std = @import("std");
-const kernels = @import("kernels.zig");
-
 const A = std.mem.Allocator;
+
+const kernels = @import("kernels.zig");
 
 /// 終端の 0 を付けてつなぐ。解放は std.heap.c_allocator で行う。
 pub fn join(parts: []const []const u8) [:0]u8 {

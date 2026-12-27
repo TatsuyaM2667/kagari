@@ -11,7 +11,7 @@ text = re.sub(r"^ *#.*$", "", text, flags=re.M)
 text = re.sub(r"__attribute__\s*\(\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\)", " ", text)
 text = re.sub(r"\s+", " ", text)
 
-POINTER = {"gpointer", "gconstpointer", "GCallback", "GAsyncReadyCallback", "GDestroyNotify", "GClosureNotify", "GSourceFunc",
+POINTER = {"gpointer", "gconstpointer", "GCallback", "GAsyncReadyCallback", "GDestroyNotify", "GClosureNotify", "GSourceFunc", "GThreadFunc",
            "WebKitURISchemeRequestCallback", "GStrv", "va_list"}
 WIDE = {"gsize", "gssize", "gint64", "guint64", "gulong", "glong", "goffset", "GType", "GTimeSpan", "size_t", "ssize_t"}
 

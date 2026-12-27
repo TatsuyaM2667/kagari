@@ -111,23 +111,23 @@ var next_id: usize = 1;
 // ---------------------------------------------------------------------------
 // JSON と照合
 
-fn get(v: ?Value, key: []const u8) ?Value {
+pub fn get(v: ?Value, key: []const u8) ?Value {
     const x = v orelse return null;
     return if (x == .object) x.object.get(key) else null;
 }
-fn text(v: ?Value) []const u8 {
+pub fn text(v: ?Value) []const u8 {
     const x = v orelse return "";
     return if (x == .string) x.string else "";
 }
-fn items(v: ?Value) []const Value {
+pub fn items(v: ?Value) []const Value {
     const x = v orelse return &.{};
     return if (x == .array) x.array.items else &.{};
 }
-fn truth(v: ?Value) bool {
+pub fn truth(v: ?Value) bool {
     const x = v orelse return false;
     return x == .bool and x.bool;
 }
-fn int(v: ?Value) ?i64 {
+pub fn int(v: ?Value) ?i64 {
     const x = v orelse return null;
     return if (x == .integer) x.integer else null;
 }

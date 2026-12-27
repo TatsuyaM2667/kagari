@@ -1,23 +1,45 @@
-# 手元のソースからパッケージを作る。使い方:
-#   cd packaging/arch && makepkg -si
-pkgname=kagari
-pkgver=0.1.0
+# Maintainer: TatsuyaM2667 <https://github.com/TatsuyaM2667>
+pkgname=kagari-git
+pkgver=r0.0000000
 pkgrel=1
-pkgdesc='縦バーだけの小さな WebKitGTK ブラウザ'
+pkgdesc="Small, translucent WebKitGTK browser with an icon-only side bar, Firefox add-ons and Firefox Sync (Japanese UI)"
 arch=('x86_64' 'aarch64')
-license=('custom')
-depends=('webkitgtk-6.0' 'gtk4' 'glibc')
-makedepends=('zig' 'pkgconf')
-optdepends=('noto-fonts-cjk: 日本語の表示'
-            'gst-plugins-good: 動画と音声の再生'
-            'gst-libav: 動画と音声の再生')
-options=('!lto')
+url="https://github.com/TatsuyaM2667/kagari"
+license=('GPL-3.0-or-later')
+depends=('webkitgtk-6.0' 'gtk4' 'glib2' 'glibc' 'libsoup3' 'glib-networking' 'hicolor-icon-theme')
+makedepends=('git' 'zig')
+checkdepends=('python')
+optdepends=('noto-fonts-cjk: Japanese text'
+            'gst-plugins-good: video and audio playback'
+            'gst-libav: more video and audio formats')
+provides=('kagari')
+conflicts=('kagari')
+options=('!lto' '!debug')
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+	cd kagari
+	printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+_make() {
+	export ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-cache"
+	make ZIGFLAGS=-mcpu=baseline CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" "$@"
+}
 
 build() {
-    # .toolchain/ がある場合 (make toolchain 済み) は、そちらの Zig が優先される
-    make -C "$startdir/../.." ZIGFLAGS=-mcpu=baseline
+	cd kagari
+	_make
+}
+
+check() {
+	cd kagari
+	_make test-browser
 }
 
 package() {
-    make -C "$startdir/../.." ZIGFLAGS=-mcpu=baseline DESTDIR="$pkgdir" PREFIX=/usr install
+	cd kagari
+	_make install DESTDIR="$pkgdir" PREFIX=/usr
+	install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
 }

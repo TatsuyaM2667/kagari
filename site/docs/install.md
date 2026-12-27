@@ -2,7 +2,29 @@
 
 Arch Linux と Chimera Linux 向けの手順です。どちらもソースからビルドします。
 
-## ソースを取得する
+## Arch Linux
+
+AUR の [kagari-git](https://aur.archlinux.org/packages/kagari-git) から入れます。
+
+```sh
+paru -S kagari-git
+```
+
+AUR ヘルパーを使わないときは、次のようにします。
+
+```sh
+git clone https://aur.archlinux.org/kagari-git.git
+```
+
+```sh
+cd kagari-git && makepkg -si
+```
+
+日本語の文字が出ないときは、`noto-fonts-cjk` を入れてください。
+
+## Chimera Linux
+
+ソースを取得します。
 
 ```sh
 git clone https://github.com/TatsuyaM2667/kagari.git
@@ -11,22 +33,6 @@ git clone https://github.com/TatsuyaM2667/kagari.git
 ```sh
 cd kagari
 ```
-
-## Arch Linux
-
-必要なものを入れます。
-
-```sh
-sudo pacman -S --needed base-devel webkitgtk-6.0 zig noto-fonts-cjk
-```
-
-パッケージを作って入れます。
-
-```sh
-cd packaging/arch && makepkg -si
-```
-
-## Chimera Linux
 
 Chimera には Odin のパッケージがなく、Zig はレシピがあるだけでバイナリ配布の対象外です。`tools/toolchain.sh` が両方の公式ビルドを取得し、SHA-256 を照合して `.toolchain/` に置きます。システムには入りません。
 
@@ -63,10 +69,10 @@ Arch でも `tools/toolchain.sh` を使えます。`.toolchain/` があれば、
 
 ## 取り除く
 
-makepkg で入れた場合は pacman で取り除きます。
+AUR から入れた場合は pacman で取り除きます。
 
 ```sh
-sudo pacman -R kagari
+sudo pacman -R kagari-git
 ```
 
 `make install` で入れた場合は、ソースのフォルダで次を実行します。

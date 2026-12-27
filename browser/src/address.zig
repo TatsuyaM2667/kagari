@@ -52,8 +52,16 @@ fn isIpv4(s: []const u8) bool {
 }
 
 pub const home = "kagari://app/";
-/// 検索先。画像もスクリプトもほとんどない軽い版を使う。
-pub const search = "https://lite.duckduckgo.com/lite/?q=";
+/// メニューで選べる検索先。先頭のものが初めの設定。url の後ろに検索語を付ける。
+pub const engines = [_]struct { id: [:0]const u8, title: [:0]const u8, url: []const u8 }{
+    .{ .id = "ddg-lite", .title = "DuckDuckGo Lite（軽い）", .url = "https://lite.duckduckgo.com/lite/?q=" },
+    .{ .id = "ddg", .title = "DuckDuckGo", .url = "https://duckduckgo.com/?q=" },
+    .{ .id = "google", .title = "Google", .url = "https://www.google.com/search?q=" },
+    .{ .id = "bing", .title = "Bing", .url = "https://www.bing.com/search?q=" },
+    .{ .id = "startpage", .title = "Startpage", .url = "https://www.startpage.com/sp/search?query=" },
+    .{ .id = "wikipedia", .title = "Wikipedia", .url = "https://ja.wikipedia.org/w/index.php?search=" },
+};
+pub var search: []const u8 = engines[0].url;
 
 pub fn isWeb(uri: []const u8) bool {
     return std.mem.startsWith(u8, uri, "http://") or std.mem.startsWith(u8, uri, "https://");

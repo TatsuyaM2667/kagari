@@ -136,6 +136,33 @@ pub fn list(a: A, store: *const Store, what: List, query: []const u8, offset: i6
     return out.toOwnedSlice(a);
 }
 
+/// Firefox アカウントでつながった、ほかの端末のタブ。
+pub fn devices(a: A, all: anytype, signed_in: bool) A.Error![]u8 {
+    var out: Out = .empty;
+    errdefer out.deinit(a);
+    try head(a, &out, "ほかの端末のタブ", true);
+    for (all) |d| {
+        try out.appendSlice(a, "<h2>");
+        try esc(a, &out, d.name);
+        try out.appendSlice(a, "</h2><ul>");
+        for (d.tabs) |t| {
+            try out.appendSlice(a, "<li><a href=\"");
+            try esc(a, &out, t.url);
+            try out.appendSlice(a, "\">");
+            try esc(a, &out, t.title);
+            try out.appendSlice(a, "<span>");
+            try esc(a, &out, t.url);
+            try out.appendSlice(a, "</span></a></li>");
+        }
+        try out.appendSlice(a, "</ul>");
+    }
+    if (all.len == 0) try out.appendSlice(a, if (signed_in)
+        "<p>ほかの端末で開いているタブはありません。</p>"
+    else
+        "<p>メニューの「Firefox アカウント」からログインすると、ほかの端末で開いているタブがここに出ます。</p>");
+    return out.toOwnedSlice(a);
+}
+
 /// offer_http は、証明書の異常のように http へ誘導すると危険な場合に false にする。
 pub fn failure(a: A, uri: []const u8, reason: []const u8, offer_http: bool) A.Error![]u8 {
     var out: Out = .empty;
@@ -172,4 +199,14 @@ test list {
     const none = try list(t.allocator, &s, l, "無い語", 0);
     defer t.allocator.free(none);
     try t.expect(std.mem.indexOf(u8, none, "一致するものはありません") != null);
+}
+
+test devices {
+    const t = std.testing;
+    const Tab = struct { url: []const u8, title: []const u8 };
+    const Device = struct { name: []const u8, tabs: []const Tab };
+    const html = try devices(t.allocator, @as([]const Device, &.{.{ .name = "<b>", .tabs = &.{.{ .url = "https://e.com/?a&b", .title = "x\"y" }} }}), true);
+    defer t.allocator.free(html);
+    try t.expect(std.mem.indexOf(u8, html, "<h2>&lt;b&gt;</h2>") != null);
+    try t.expect(std.mem.indexOf(u8, html, "href=\"https://e.com/?a&amp;b\">x&quot;y") != null);
 }

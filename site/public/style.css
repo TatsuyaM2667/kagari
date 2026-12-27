@@ -70,7 +70,7 @@ header nav a:hover { text-decoration: underline; }
 .shot { display: grid; grid-template-columns: 1.7fr 1fr; gap: clamp(24px, 4vw, 56px); align-items: center; }
 .shot img { height: auto; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 16px 40px #0002; }
 .shot small { color: var(--soft); font-size: 14px; }
-.facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; border-top: 1px solid var(--line); }
+.facts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 32px; border-top: 1px solid var(--line); }
 #home .facts h2 { font-size: 20px; }
 .facts p { margin: 8px 0 0; }
 .made { background: var(--deep); color: #f4f1e8; }

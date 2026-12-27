@@ -148,7 +148,7 @@ pub const Store = struct {
                     if (std.mem.startsWith(u8, bare, w) or std.mem.startsWith(u8, rest, w)) score += 60;
                 }
             }
-            const days = @divTrunc(@max(0, now - e.time), 86400);
+            const days: i64 = @divTrunc(@max(0, now - e.time), 86400); // 型を書かないと符号なしになり、下の引き算で落ちる
             score += @min(e.visits, 40);
             score += @max(0, 30 - days);
             // 挿入ソートで上位だけを保つ
@@ -182,6 +182,8 @@ test Store {
     try t.expectEqual(1, m.len);
     var one: [1]Match = undefined;
     try t.expectEqualStrings("https://ziglang.org/", s.match("zig", 300, &one)[0].entry.url);
+
+    try t.expectEqual(2, s.match("zig", 300 + 400 * 86400, &out).len); // 30 日より古い履歴
 
     try s.put("https://c.example/", "改行\nと\tタブ", 1);
     try t.expectEqualStrings("改行 と タブ", s.list.items[2].title);

@@ -21,6 +21,12 @@ make test
 make test-extension
 ```
 
+Firefox アカウントの同期も同じように、手元の代役サーバーを相手に確かめます。Python の cryptography が必要です。
+
+```sh
+make test-sync
+```
+
 ## フォルダの構成
 
 | 場所 | 内容 |

@@ -8,6 +8,7 @@ const ext = @import("ext.zig");
 const filter = @import("filter.zig");
 const pages = @import("pages.zig");
 const store = @import("store.zig");
+const sync = @import("sync.zig");
 const join = store.join;
 
 const app_id = "io.github.kagari.Kagari";
@@ -41,6 +42,7 @@ const App = struct {
     bookmarks: store.Store = undefined,
     windows: std.ArrayList(*Window) = .empty,
     closed: std.ArrayList([:0]u8) = .empty, // 閉じたタブの URL
+    zooms: std.StringHashMapUnmanaged(f64) = .empty, // サイトごとの拡大率
     data_dir: [:0]u8 = undefined,
     config_dir: [:0]u8 = undefined,
     cache_dir: [:0]u8 = undefined,
@@ -66,6 +68,11 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
         c.g_free(x.ptr);
         app.block_ads = false;
     }
+    if (readFile(app.config_dir, "/search")) |x| {
+        useSearch(address.trim(x));
+        c.g_free(x.ptr);
+    }
+    loadZooms();
 
     app.session = c.webkit_network_session_new(app.data_dir, app.cache_dir);
     c.webkit_network_session_set_itp_enabled(app.session, 1);
@@ -90,6 +97,7 @@ fn onStartup(gtk: c.Ptr, _: c.Opt) callconv(.c) void {
 
     loadFilters();
     ext.start();
+    sync.start();
     c.gtk_window_set_default_icon_name(app_id);
     for (accels) |x| {
         const keys = [_]?c.Str{ x[1], if (x.len > 2 and x[2][0] != 0) x[2] else null, null };
@@ -180,7 +188,7 @@ fn searchUri(words: []const u8) [:0]u8 {
 // ---------------------------------------------------------------------------
 // 保存ファイル
 
-fn readFile(dir: []const u8, name: []const u8) ?[]u8 {
+pub fn readFile(dir: []const u8, name: []const u8) ?[]u8 {
     const path = join(&.{ dir, name });
     defer a.free(path);
     var p: ?[*]u8 = null;
@@ -189,20 +197,20 @@ fn readFile(dir: []const u8, name: []const u8) ?[]u8 {
     return p.?[0..n];
 }
 
-fn writeFile(dir: []const u8, name: []const u8, data: []const u8) void {
+pub fn writeFile(dir: []const u8, name: []const u8, data: []const u8) void {
     const path = join(&.{ dir, name });
     defer a.free(path);
     // 一時ファイルに書いて差し替えるので、途中で落ちても前の内容が残る
     _ = c.g_file_set_contents_full(path, data.ptr, @intCast(data.len), 1, 0o600, null);
 }
 
-fn readInto(s: *store.Store, name: []const u8) void {
+pub fn readInto(s: *store.Store, name: []const u8) void {
     const data = readFile(app.data_dir, name) orelse return;
     defer c.g_free(data.ptr);
     s.parse(data) catch oom();
 }
 
-fn saveStore(s: *store.Store, name: []const u8, keep: usize) void {
+pub fn saveStore(s: *store.Store, name: []const u8, keep: usize) void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     const items = s.list.items;
@@ -230,10 +238,26 @@ fn loadHistory() void {
 fn recordVisit(url: []const u8, title: []const u8, time: i64) void {
     app.history.put(url, title, time) catch oom();
     const i = app.history.by_url.get(url) orelse return;
+    appendLine(&app.history, app.history.list.items[i], history_file);
+    sync.visited(url, title, time);
+}
+
+/// ほかの端末の履歴を取り込む。手元の方が新しいものは変えない。
+pub fn addHistory(list: []const sync.Page) void {
+    var changed = false;
+    for (list) |p| {
+        if (app.history.by_url.get(p.url)) |i| if (app.history.list.items[i].time >= p.time) continue;
+        app.history.put(p.url, p.title, p.time) catch oom();
+        changed = true;
+    }
+    if (changed) saveStore(&app.history, history_file, max_history);
+}
+
+pub fn appendLine(s: *store.Store, e: store.Entry, name: []const u8) void {
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(a);
-    app.history.formatLine(&line, app.history.list.items[i]) catch oom();
-    const path = join(&.{ app.data_dir, history_file });
+    s.formatLine(&line, e) catch oom();
+    const path = join(&.{ app.data_dir, name });
     defer a.free(path);
     const fd = open(path, 0o1 | 0o100 | 0o2000 | 0o2000000, @as(c_uint, 0o600)); // WRONLY|CREAT|APPEND|CLOEXEC
     if (fd < 0) return;
@@ -346,6 +370,58 @@ fn finishFilter(fs: c.Ptr, load: *FilterLoad) void {
     c.g_object_unref(fs);
 }
 
+/// 公開されている一覧を取り込む。標準の一覧より広く防げるが、読み込みは少し重くなる。
+const Lists = struct {
+    window: *Window,
+    ok: bool = true,
+    const from = [_][2][:0]const u8{
+        .{ "/filters/kagari-easylist.txt", "https://easylist.to/easylist/easylist.txt" },
+        .{ "/filters/kagari-japanese.txt", "https://filters.adtidy.org/extension/ublock/filters/7.txt" },
+    };
+};
+var lists_busy = false;
+
+fn updateLists(w: *Window) void {
+    if (lists_busy) return;
+    lists_busy = true;
+    w.sayFor("広告ブロック一覧を取得しています…", 0);
+    const x = a.create(Lists) catch oom();
+    x.* = .{ .window = w };
+    c.g_thread_unref(c.g_thread_new("kagari-lists", fetchLists, x));
+}
+
+fn fetchLists(data: c.Opt) callconv(.c) c.Opt {
+    const x: *Lists = @ptrCast(@alignCast(data.?));
+    const soup = c.soup_session_new_with_options("timeout", @as(c_uint, 30), @as(?*anyopaque, null));
+    defer c.g_object_unref(soup);
+    const dir = join(&.{ app.config_dir, "/filters" });
+    defer a.free(dir);
+    _ = c.g_mkdir_with_parents(dir, 0o700);
+    for (Lists.from) |l| {
+        const msg = c.soup_message_new("GET", l[1]).?;
+        defer c.g_object_unref(msg);
+        const bytes = c.soup_session_send_and_read(soup, msg, null, null);
+        defer if (bytes) |b| c.g_bytes_unref(b);
+        var n: usize = 0;
+        const p = if (bytes) |b| c.g_bytes_get_data(b, &n) else null;
+        // 途中のエラー画面などを一覧として保存しない
+        if (p != null and c.soup_message_get_status(msg) == 200 and std.mem.indexOf(u8, p.?[0..@min(n, 200)], "[Adblock Plus") != null) {
+            writeFile(app.config_dir, l[0], p.?[0..n]);
+        } else x.ok = false;
+    }
+    _ = c.g_idle_add(onLists, x);
+    return null;
+}
+
+fn onLists(data: c.Opt) callconv(.c) c_int {
+    const x: *Lists = @ptrCast(@alignCast(data.?));
+    defer a.destroy(x);
+    lists_busy = false;
+    loadFilters();
+    if (Window.alive(x.window)) |w| w.say(if (x.ok) "広告ブロック一覧を更新しました。準備ができしだい、次に開くページから効きます。" else "広告ブロック一覧の一部を取得できませんでした。接続を確かめて、もう一度試してください。");
+    return 0;
+}
+
 /// 開いているすべてのタブに、広告ブロックの入り切りを反映する。
 fn applyFilter() void {
     for (app.windows.items) |w| {
@@ -372,6 +448,12 @@ fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
     const offset = @divTrunc(c.g_date_time_get_utc_offset(d), 1_000_000);
     c.g_date_time_unref(d);
 
+    if (std.mem.eql(u8, uri, "kagari://app/tabs")) {
+        const html = pages.devices(a, sync.devices(), sync.signedIn()) catch oom();
+        defer a.free(html);
+        return finishHtml(req, html);
+    }
+
     var query: [:0]u8 = join(&.{""});
     defer a.free(query);
     if (std.mem.indexOf(u8, uri, "?q=")) |i| {
@@ -385,7 +467,7 @@ fn onKagariScheme(req: c.Ptr, _: c.Opt) callconv(.c) void {
         }
     }
     const what: pages.List, const from = if (std.mem.startsWith(u8, uri, "kagari://app/bookmarks"))
-        .{ pages.List{ .title = "ブックマーク", .action = "/bookmarks", .empty = "ブックマークはまだありません。アドレスバーの右の星で追加できます。", .by_day = false }, &app.bookmarks }
+        .{ pages.List{ .title = "ブックマーク", .action = "/bookmarks", .empty = "ブックマークはまだありません。Ctrl+D か、アドレス欄の右の星で追加できます。", .by_day = false }, &app.bookmarks }
     else
         .{ pages.List{ .title = "履歴", .action = "/history", .empty = "履歴はありません。", .by_day = true }, &app.history };
     const html = pages.list(a, from, what, query, offset) catch oom();
@@ -422,6 +504,7 @@ pub const Window = struct {
     popover: c.Ptr,
     choices: c.Ptr,
     choice_uris: [max_choices]?[:0]u8 = @splat(null),
+    choice_tabs: [max_choices]bool = undefined, // 開いているタブを指す候補
     find_bar: c.Ptr,
     find_entry: c.Ptr,
     status: c.Ptr,
@@ -587,7 +670,7 @@ pub const Window = struct {
     }
 
     pub fn addTab(w: *Window, uri: c.Str, front: bool) c.Ptr {
-        const v = w.newView();
+        const v = w.newView(ext.content(w.private));
         w.attach(v, front, null);
         c.webkit_web_view_load_uri(v, uri);
         return v;
@@ -595,19 +678,17 @@ pub const Window = struct {
 
     /// 開かれるまで読み込まないタブ。題名とアイコンは前回の記録から出す。
     fn addSleeping(w: *Window, uri: c.Str, at: c_int) void {
-        const v = w.newView();
+        const v = w.newView(ext.content(w.private));
         c.g_object_set_data_full(v, "sleeping", c.g_strdup(uri), c.g_free);
         w.attach(v, false, at);
-        const url = std.mem.span(uri);
-        const known = if (app.history.by_url.get(url)) |i| app.history.list.items[i].title else "";
-        const title = join(&.{if (known.len > 0) known else url});
+        const title = join(&.{titleOf(v)});
         defer a.free(title);
         nameTab(v, title);
         const db = c.webkit_website_data_manager_get_favicon_database(c.webkit_network_session_get_website_data_manager(w.session)) orelse return;
         c.webkit_favicon_database_get_favicon(db, uri, null, &onStoredIcon, c.g_object_ref(v));
     }
 
-    fn newView(w: *Window) c.Ptr {
+    pub fn newView(w: *Window, content: c.Ptr) c.Ptr {
         return c.g_object_new(
             c.webkit_web_view_get_type(),
             "network-session",
@@ -615,13 +696,13 @@ pub const Window = struct {
             "settings",
             app.settings,
             "user-content-manager",
-            ext.content(w.private),
+            content,
             @as(?*anyopaque, null),
         );
     }
 
     /// at が null なら、表示中のタブの次に入れる。
-    fn attach(w: *Window, v: c.Ptr, front: bool, at: ?c_int) void {
+    pub fn attach(w: *Window, v: c.Ptr, front: bool, at: ?c_int) void {
         const icon = c.gtk_image_new();
         const close_btn = c.gtk_button_new_from_icon_name("window-close-symbolic");
         const tab = c.gtk_overlay_new();
@@ -634,7 +715,14 @@ pub const Window = struct {
         c.gtk_widget_set_halign(close_btn, 2);
         c.gtk_widget_set_valign(close_btn, 1);
         c.gtk_overlay_set_child(tab, icon);
+        const sound = c.gtk_image_new();
+        c.gtk_widget_add_css_class(sound, "tab-sound");
+        c.gtk_widget_set_halign(sound, 2);
+        c.gtk_widget_set_valign(sound, 2);
+        c.gtk_widget_set_visible(sound, 0);
+        c.gtk_overlay_add_overlay(tab, sound);
         c.gtk_overlay_add_overlay(tab, close_btn);
+        c.g_object_set_data(v, "sound", sound);
         c.g_object_set_data(v, "window", w);
         c.g_object_set_data(v, "icon", icon);
         c.g_object_set_data(v, "tab", tab);
@@ -656,6 +744,8 @@ pub const Window = struct {
         c.connect(v, "notify::favicon", &onFavicon, null);
         c.connect(v, "notify::is-loading", &onProgress, null);
         c.connect(v, "notify::estimated-load-progress", &onProgress, null);
+        c.connect(v, "notify::is-playing-audio", &onSound, null);
+        c.connect(v, "notify::is-muted", &onSound, null);
         c.connect(v, "decide-policy", &onPolicy, null);
         c.connect(v, "permission-request", &onPermission, null);
         c.connect(v, "create", &onCreate, null);
@@ -815,13 +905,23 @@ pub const Window = struct {
         const hits = app.history.match(input, now(), &found);
         var marked: [max_choices]store.Match = undefined;
         const marks = app.bookmarks.match(input, now(), &marked);
+        var tabs: store.Store = .init(a);
+        defer tabs.deinit();
+        for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |i| {
+            const v = c.gtk_notebook_get_nth_page(w.book, @intCast(i)).?;
+            if (w.view() == v) continue;
+            tabs.put(std.mem.span(uriOf(v) orelse continue), titleOf(v), 0) catch oom();
+        }
+        var opened: [3]store.Match = undefined;
+        const here = tabs.match(input, now(), &opened);
         var n: usize = 0;
-        for ([_][]store.Match{ marks[0..@min(3, marks.len)], hits }) |group| {
+        for ([_][]store.Match{ here, marks[0..@min(3, marks.len)], hits }, 0..) |group, kind| {
             next: for (group) |m| {
                 if (n == max_choices) break;
                 for (w.choice_uris[0..n]) |u| if (std.mem.eql(u8, u.?, m.entry.url)) continue :next;
                 w.choice_uris[n] = join(&.{m.entry.url});
-                c.gtk_list_box_append(w.choices, choiceRow(m.entry));
+                w.choice_tabs[n] = kind == 0;
+                c.gtk_list_box_append(w.choices, choiceRow(m.entry, kind == 0));
                 n += 1;
             }
         }
@@ -839,10 +939,10 @@ pub const Window = struct {
     }
 };
 
-fn choiceRow(e: *const store.Entry) c.Ptr {
+fn choiceRow(e: *const store.Entry, tab: bool) c.Ptr {
     const box = c.gtk_box_new(1, 0);
     const title = c.gtk_label_new(e.title);
-    const url = c.gtk_label_new(e.url);
+    const url = c.gtk_label_new(if (tab) "開いているタブへ移る" else e.url);
     for ([_]c.Ptr{ title, url }) |l| {
         c.gtk_label_set_ellipsize(l, 3);
         c.gtk_label_set_xalign(l, 0);
@@ -891,6 +991,7 @@ fn installCss(widget: c.Ptr) void {
         \\.glass notebook tab:hover:not(:checked) { background: alpha(@theme_base_color, .30); }
         \\.tab-close { opacity: 0; min-width: 15px; min-height: 15px; padding: 0; border-radius: 8px; background: @theme_base_color; -gtk-icon-size: 10px; }
         \\tab:checked:hover .tab-close, .tab-close:focus { opacity: 1; }
+        \\.tab-sound { -gtk-icon-size: 11px; padding: 1px; border-radius: 7px; background: @theme_base_color; }
         \\.glass .find > revealer > box, .glass .status { padding: 5px 8px; }
         \\.glass .find { margin: 4px 10px 0; padding: 0; background: none; border: none; box-shadow: none; }
         \\.glass .find > revealer > box { margin: 6px; }
@@ -960,7 +1061,16 @@ fn onEntryActivate(_: c.Ptr, data: c.Opt) callconv(.c) void {
 fn onChoice(_: c.Ptr, row: c.Ptr, data: c.Opt) callconv(.c) void {
     const w = Window.from(data);
     const i: usize = @intCast(c.gtk_list_box_row_get_index(row));
-    if (i < max_choices) if (w.choice_uris[i]) |u| w.navigate(u);
+    if (i >= max_choices) return;
+    const uri = w.choice_uris[i] orelse return;
+    if (w.choice_tabs[i]) for (0..@intCast(c.gtk_notebook_get_n_pages(w.book))) |k| {
+        const v = c.gtk_notebook_get_nth_page(w.book, @intCast(k)).?;
+        if (w.view() == v or !std.mem.eql(u8, std.mem.span(uriOf(v) orelse continue), uri)) continue;
+        c.gtk_notebook_set_current_page(w.book, @intCast(k));
+        _ = c.gtk_widget_grab_focus(v);
+        return;
+    };
+    w.navigate(uri);
 }
 
 fn onEntryChanged(_: c.Ptr, data: c.Opt) callconv(.c) void {
@@ -1035,6 +1145,18 @@ pub fn windowOf(v: c.Ptr) ?*Window {
 pub fn uriOf(v: c.Ptr) ?c.Str {
     if (c.g_object_get_data(v, "sleeping")) |s| return @ptrCast(s);
     return c.webkit_web_view_get_uri(v);
+}
+
+/// 読み込み前のタブでは、前回の題名を履歴から出す。
+pub fn titleOf(v: c.Ptr) []const u8 {
+    if (c.webkit_web_view_get_title(v)) |t| if (t[0] != 0) return std.mem.span(t);
+    const uri = std.mem.span(uriOf(v) orelse return "");
+    return if (app.history.by_url.get(uri)) |i| app.history.list.items[i].title else uri;
+}
+
+/// すべてのウィンドウの表示を、今の状態に合わせ直す。
+pub fn showAll() void {
+    for (app.windows.items) |w| if (w.view()) |v| w.show(v);
 }
 
 fn wake(v: c.Ptr) void {
@@ -1124,6 +1246,15 @@ fn onFavicon(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
     }
 }
 
+/// 音を出しているタブと、音を消したタブに印を付ける。
+fn onSound(v: c.Ptr, _: c.Ptr, _: c.Opt) callconv(.c) void {
+    if (windowOf(v) == null) return;
+    const sound = c.g_object_get_data(v, "sound").?;
+    const muted = c.webkit_web_view_get_is_muted(v) != 0;
+    c.gtk_image_set_from_icon_name(sound, if (muted) "audio-volume-muted-symbolic" else "audio-volume-high-symbolic");
+    c.gtk_widget_set_visible(sound, @intFromBool(muted or c.webkit_web_view_is_playing_audio(v) != 0));
+}
+
 /// 自前の画面だけを透かす。一般のサイトは白い背景を前提に作られているので不透明にする。
 fn seeThrough(v: c.Ptr, on: bool) void {
     const x: f32 = if (on) 0 else 1;
@@ -1137,6 +1268,7 @@ fn onLoadChanged(v: c.Ptr, event: c_int, _: c.Opt) callconv(.c) void {
     if (event == 2) {
         const uri = std.mem.span(c.webkit_web_view_get_uri(v) orelse "");
         seeThrough(v, std.mem.startsWith(u8, uri, "kagari:"));
+        c.webkit_web_view_set_zoom_level(v, app.zooms.get(address.host(uri)) orelse 1);
     }
     ext.navigated(w, v, event);
     if (w.private) return;
@@ -1331,7 +1463,7 @@ fn onStatusOpen(_: c.Ptr, data: c.Opt) callconv(.c) void {
     c.g_object_unref(file);
 }
 
-fn frontWindow() ?*Window {
+pub fn frontWindow() ?*Window {
     const active = c.gtk_application_get_active_window(app.gtk);
     for (app.windows.items) |w| if (active == w.gtk) return w;
     return if (app.windows.items.len > 0) app.windows.items[0] else null;
@@ -1362,19 +1494,32 @@ fn onDestination(d: c.Ptr, suggested: c.Str, _: c.Opt) callconv(.c) c_int {
     defer a.free(dir);
     _ = c.g_mkdir_with_parents(dir, 0o755);
 
+    const path = freePath(dir, name);
+    defer a.free(path);
+    c.webkit_download_set_destination(d, path);
+    return 1;
+}
+
+/// 同じ名前のファイルを上書きしない置き場所。
+fn freePath(dir: []const u8, name: []const u8) [:0]u8 {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
     const stem = if (std.mem.endsWith(u8, name[0..dot], ".tar")) dot - 4 else dot;
     var path = join(&.{ dir, "/", name });
     var n: u32 = 1;
-    while (c.g_file_test(path, 1 << 4) != 0) : (n += 1) { // 同名のファイルは上書きしない
+    while (c.g_file_test(path, 1 << 4) != 0) : (n += 1) {
         var num: [16]u8 = undefined;
         const tag = std.fmt.bufPrint(&num, " ({d})", .{n}) catch unreachable;
         a.free(path);
         path = join(&.{ dir, "/", name[0..stem], tag, name[stem..] });
     }
-    defer a.free(path);
-    c.webkit_download_set_destination(d, path);
-    return 1;
+    return path;
+}
+
+/// 通知に「フォルダを開く」を付ける。path は w が持つ。
+fn offerFolder(w: *Window, path: [:0]u8) void {
+    if (w.status_path) |p| a.free(p);
+    w.status_path = path;
+    c.gtk_widget_set_visible(w.status_open, 1);
 }
 
 fn baseName(d: c.Ptr) []const u8 {
@@ -1406,10 +1551,8 @@ fn onDownloadFinished(d: c.Ptr, _: c.Opt) callconv(.c) void {
     const text = join(&.{ "ダウンロードしました: ", baseName(d) });
     defer a.free(text);
     w.sayFor(text, 0);
-    if (w.status_path) |p| a.free(p);
     const path = join(&.{std.mem.span(c.webkit_download_get_destination(d) orelse return)});
-    w.status_path = path;
-    c.gtk_widget_set_visible(w.status_open, 1);
+    offerFolder(w, path);
     if (std.mem.endsWith(u8, path, ".xpi") and !w.private) ext.install(w, path);
 }
 
@@ -1550,7 +1693,7 @@ const actions = [_]struct { c.Str, Handler }{
     }.f },
     .{ "zoom-reset", struct {
         fn f(w: *Window) void {
-            if (w.view()) |v| c.webkit_web_view_set_zoom_level(v, 1);
+            zoom(w, 0);
         }
     }.f },
     .{ "fullscreen", struct {
@@ -1572,6 +1715,24 @@ const actions = [_]struct { c.Str, Handler }{
     }.f },
     .{ "clear-data", clearData },
     .{ "extensions", ext.openPanel },
+    .{ "account", sync.openAccount },
+    .{ "update-lists", updateLists },
+    .{ "device-tabs", struct {
+        fn f(w: *Window) void {
+            _ = w.addTab("kagari://app/tabs", true);
+        }
+    }.f },
+    .{ "mute", struct {
+        fn f(w: *Window) void {
+            if (w.view()) |v| c.webkit_web_view_set_is_muted(v, @intFromBool(c.webkit_web_view_get_is_muted(v) == 0));
+        }
+    }.f },
+    .{ "save-image", struct {
+        fn f(w: *Window) void {
+            const v = w.view() orelse return;
+            c.webkit_web_view_get_snapshot(v, 1, 0, null, onPageImage, w);
+        }
+    }.f },
 };
 
 const accels = [_][3]c.Str{
@@ -1601,6 +1762,16 @@ const accels = [_][3]c.Str{
     .{ "win.print", "<Control>p", "" },
     .{ "win.inspect", "F12", "<Control><Shift>i" },
     .{ "win.extensions", "<Control><Shift>a", "" },
+    .{ "win.mute", "<Control>m", "" },
+    .{ "win.go-tab(1)", "<Control>1", "<Alt>1" },
+    .{ "win.go-tab(2)", "<Control>2", "<Alt>2" },
+    .{ "win.go-tab(3)", "<Control>3", "<Alt>3" },
+    .{ "win.go-tab(4)", "<Control>4", "<Alt>4" },
+    .{ "win.go-tab(5)", "<Control>5", "<Alt>5" },
+    .{ "win.go-tab(6)", "<Control>6", "<Alt>6" },
+    .{ "win.go-tab(7)", "<Control>7", "<Alt>7" },
+    .{ "win.go-tab(8)", "<Control>8", "<Alt>8" },
+    .{ "win.go-tab(9)", "<Control>9", "<Alt>9" },
 };
 
 fn installActions(w: *Window) void {
@@ -1619,20 +1790,89 @@ fn installActions(w: *Window) void {
     c.connect(ads, "activate", &onToggleAds, w);
     c.g_action_map_add_action(w.gtk, ads);
     c.g_object_unref(ads);
+    const engine = c.g_simple_action_new_stateful("search", @constCast("s"), c.g_variant_new_string(for (address.engines) |e| {
+        if (e.url.ptr == address.search.ptr) break e.id;
+    } else ""));
+    c.connect(engine, "activate", &onSearchEngine, null);
+    c.g_action_map_add_action(w.gtk, engine);
+    c.g_object_unref(engine);
+    const go = c.g_simple_action_new("go-tab", @constCast("i"));
+    c.connect(go, "activate", &onGoTab, w);
+    c.g_action_map_add_action(w.gtk, go);
+    c.g_object_unref(go);
+}
+
+/// Ctrl+1 から Ctrl+8 はその番号のタブ、Ctrl+9 は最後のタブ。
+fn onGoTab(_: c.Ptr, n: c.Opt, data: c.Opt) callconv(.c) void {
+    const w = Window.from(data);
+    const i = c.g_variant_get_int32(n.?);
+    const count = c.gtk_notebook_get_n_pages(w.book);
+    if (i != 9 and i > count) return;
+    c.gtk_notebook_set_current_page(w.book, if (i == 9) count - 1 else i - 1);
+    _ = c.gtk_widget_grab_focus(w.view().?);
+}
+
+/// name は一覧の id か、検索語を後ろに付けて使うアドレス。
+fn useSearch(name: []const u8) void {
+    for (address.engines) |e| {
+        if (std.mem.eql(u8, e.id, name)) address.search = e.url;
+    }
+    if (address.isWeb(name)) address.search = join(&.{name});
+}
+
+fn onSearchEngine(_: c.Ptr, id: c.Opt, _: c.Opt) callconv(.c) void {
+    const name = std.mem.span(c.g_variant_get_string(id.?, null));
+    useSearch(name);
+    writeFile(app.config_dir, "/search", name);
+    // どのウィンドウのメニューにも、選んだものを示す
+    for (app.windows.items) |w| c.g_simple_action_set_state(c.g_action_map_lookup_action(w.gtk, "search").?, c.g_variant_new_string(@ptrCast(name.ptr)));
+}
+
+fn onPageImage(v: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
+    const w = Window.alive(data) orelse return;
+    const t = c.webkit_web_view_get_snapshot_finish(v.?, r, null) orelse return w.say("ページを画像にできませんでした");
+    defer c.g_object_unref(t);
+    const dir = if (c.g_get_user_special_dir(6)) |d| join(&.{std.mem.span(d)}) else join(&.{ std.mem.span(c.g_get_home_dir()), "/Pictures" });
+    defer a.free(dir);
+    _ = c.g_mkdir_with_parents(dir, 0o755);
+    const host = address.host(std.mem.span(c.webkit_web_view_get_uri(v.?) orelse ""));
+    const name = join(&.{ if (host.len > 0) host else "kagari", ".png" });
+    defer a.free(name);
+    std.mem.replaceScalar(u8, name, ':', '_');
+    const path = freePath(dir, name);
+    if (c.gdk_texture_save_to_png(t, path) == 0) {
+        a.free(path);
+        return w.say("画像を保存できませんでした");
+    }
+    const text = join(&.{ "画像を保存しました: ", path[dir.len + 1 ..] });
+    defer a.free(text);
+    w.say(text);
+    offerFolder(w, path);
 }
 
 fn buildMenu() c.Ptr {
     const sections = [_][]const [2]c.Str{
         &.{ .{ "新しいタブ", "win.new-tab" }, .{ "新しいウィンドウ", "win.new-window" }, .{ "新しいプライベートウィンドウ", "win.private-window" } },
         &.{ .{ "ブックマーク", "win.bookmarks" }, .{ "履歴", "win.history" }, .{ "閉じたタブを開く", "win.reopen-tab" } },
-        &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" } },
-        &.{ .{ "拡張機能…", "win.extensions" }, .{ "広告ブロック", "win.block-ads" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
+        &.{ .{ "Firefox アカウント…", "win.account" }, .{ "ほかの端末のタブ", "win.device-tabs" } },
+        &.{ .{ "ページ内検索", "win.find" }, .{ "拡大", "win.zoom-in" }, .{ "縮小", "win.zoom-out" }, .{ "元の大きさ", "win.zoom-reset" }, .{ "印刷…", "win.print" }, .{ "ページを画像で保存", "win.save-image" }, .{ "タブの音を消す・戻す", "win.mute" } },
+        &.{ .{ "拡張機能…", "win.extensions" }, .{ "広告ブロック", "win.block-ads" }, .{ "広告ブロック一覧を取得・更新", "win.update-lists" }, .{ "閲覧データを消去…", "win.clear-data" }, .{ "開発者ツール", "win.inspect" } },
         &.{ .{ "最小化", "window.minimize" }, .{ "最大化", "window.toggle-maximized" }, .{ "ウィンドウを閉じる", "window.close" } },
     };
     const menu = c.g_menu_new();
     for (sections) |items| {
         const s = c.g_menu_new();
         for (items) |i| c.g_menu_append(s, i[0], i[1]);
+        if (std.mem.eql(u8, std.mem.span(items[0][1]), "win.extensions")) {
+            const list = c.g_menu_new();
+            for (address.engines) |e| {
+                const action = join(&.{ "win.search::", e.id });
+                defer a.free(action);
+                c.g_menu_append(list, e.title, action);
+            }
+            c.g_menu_append_submenu(s, "検索先", list);
+            c.g_object_unref(list);
+        }
         c.g_menu_append_section(menu, null, s);
         c.g_object_unref(s);
     }
@@ -1648,7 +1888,34 @@ fn openWindow(private: bool) void {
 
 fn zoom(w: *Window, by: f64) void {
     const v = w.view() orelse return;
-    c.webkit_web_view_set_zoom_level(v, std.math.clamp(c.webkit_web_view_get_zoom_level(v) * by, 0.3, 5));
+    const z = if (by == 0) 1 else std.math.clamp(c.webkit_web_view_get_zoom_level(v) * by, 0.3, 5);
+    c.webkit_web_view_set_zoom_level(v, z);
+    const host = address.host(std.mem.span(c.webkit_web_view_get_uri(v) orelse return));
+    if (w.private or host.len == 0) return;
+    if (@abs(z - 1) < 0.01) {
+        _ = app.zooms.remove(host);
+    } else if (app.zooms.getPtr(host)) |p| {
+        p.* = z;
+    } else app.zooms.put(a, join(&.{host}), z) catch oom();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var it = app.zooms.iterator();
+    while (it.next()) |e| {
+        var buf: [32]u8 = undefined;
+        for ([_][]const u8{ e.key_ptr.*, std.fmt.bufPrint(&buf, "\t{d:.3}\n", .{e.value_ptr.*}) catch unreachable }) |x| out.appendSlice(a, x) catch oom();
+    }
+    writeFile(app.data_dir, "/zoom.tsv", out.items);
+}
+
+fn loadZooms() void {
+    const data = readFile(app.data_dir, "/zoom.tsv") orelse return;
+    defer c.g_free(data.ptr);
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const z = std.fmt.parseFloat(f64, line[tab + 1 ..]) catch continue;
+        if (z >= 0.3 and z <= 5) app.zooms.put(a, join(&.{line[0..tab]}), z) catch oom();
+    }
 }
 
 fn toggleBookmark(w: *Window) void {
@@ -1657,10 +1924,12 @@ fn toggleBookmark(w: *Window) void {
     if (!address.isWeb(uri)) return;
     if (app.bookmarks.has(uri)) {
         app.bookmarks.remove(uri);
+        sync.unmarked(uri);
         w.say("ブックマークから外しました");
     } else {
         const title = if (c.webkit_web_view_get_title(v)) |t| std.mem.span(t) else "";
         app.bookmarks.put(uri, title, now()) catch oom();
+        sync.marked(uri);
         w.say("ブックマークに追加しました");
     }
     saveStore(&app.bookmarks, "/bookmarks.tsv", std.math.maxInt(usize));
@@ -1689,6 +1958,9 @@ fn onClearAnswer(dialog: c.Opt, r: c.Ptr, data: c.Opt) callconv(.c) void {
     if (c.gtk_alert_dialog_choose_finish(dialog.?, r, null) != 1) return;
     app.history.clear();
     writeFile(app.data_dir, history_file, "");
+    sync.forgetVisits();
+    app.zooms.clearRetainingCapacity(); // どのサイトを見たかが残らないようにする
+    writeFile(app.data_dir, "/zoom.tsv", "");
     while (app.closed.pop()) |u| a.free(u);
     const m = c.webkit_network_session_get_website_data_manager(app.session);
     c.webkit_website_data_manager_clear(m, (1 << 12) - 1, 0, null, null, null);

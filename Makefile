@@ -23,7 +23,7 @@ ODINFLAGS =
 B = build
 APP = io.github.kagari.Kagari
 BROWSER = browser/src/main.zig browser/src/c.zig browser/src/address.zig browser/src/ext.zig browser/src/ext.js browser/src/filter.zig \
-	browser/src/kernels.zig browser/src/pages.zig browser/src/store.zig browser/src/blocklist.txt
+	browser/src/kernels.zig browser/src/pages.zig browser/src/store.zig browser/src/sync.zig browser/src/blocklist.txt
 TEXT = search/text/text.odin
 SEARCH = search/saguri/charset.odin search/saguri/crawl.odin search/saguri/fetch.odin search/saguri/html.odin \
 	search/saguri/index.odin search/saguri/kernels.odin search/saguri/libc.odin search/saguri/local.odin \
@@ -85,9 +85,13 @@ test: test-browser test-search test-crawl test-site
 test-extension: $(B)/kagari
 	python3 tests/extension_test.py $(B)/kagari
 
+# 手元の代役サーバーとの同期を確かめる。画面と Python の cryptography が必要
+test-sync: $(B)/kagari
+	python3 tests/sync_test.py $(B)/kagari
+
 test-browser: $(B)/kernels.o
 	python3 tests/check_externs.py
-	for f in address ext filter pages store; do \
+	for f in address ext filter pages store sync; do \
 		$(ZIG) test browser/src/$$f.zig $(B)/kernels.o -lc --cache-dir $(B)/zig-cache || exit 1; done
 
 test-search: $(B)/kernels.o search/saguri/ui/ui.wasm
@@ -116,4 +120,4 @@ uninstall:
 clean:
 	rm -rf $(B) search/saguri/ui/ui.wasm site/dist
 
-.PHONY: all saguri toolchain site site-deploy test test-extension test-browser test-search test-crawl test-site install uninstall clean
+.PHONY: all saguri toolchain site site-deploy test test-extension test-sync test-browser test-search test-crawl test-site install uninstall clean
